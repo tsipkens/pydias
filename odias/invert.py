@@ -7,9 +7,72 @@ from scipy.sparse.linalg import lsqr, spsolve
 from scipy.linalg import solve
 from scipy.optimize import lsq_linear, nnls, least_squares, minimize, Bounds
 from scipy.interpolate import interp1d
-import osqp
+import warnings
 
 from autils.tools import tqdm2 as tqdm
+
+
+def lsq_clarabel(A, b, C=None, d=None, tol=1e-8):
+    """
+    Non-negative least squares, min ||A x - b||^2 s.t. x >= 0 (and C x = d),
+    solved with the Clarabel interior-point solver.
+
+    The residuals are introduced as extra variables, r = A x - b, so that the
+    problem is posed as
+        min r'r  s.t.  A x - r = b,  x >= 0.
+    This avoids forming A'A, which is much denser (and worse conditioned) than
+    A for typical kernels. The sparse LDL factorization inside Clarabel uses a
+    fill-reducing (AMD) ordering, so no manual reordering/banding is required.
+
+    Parameters:
+    A   : array-like or sparse matrix (m x n)
+    b   : array-like (m,)
+    C   : array-like or sparse matrix, optional
+          Linear equality constraint matrix (C x = d)
+    d   : array-like, optional
+    tol : float, optional
+          Gap and feasibility tolerances passed to Clarabel.
+
+    Returns:
+    x   : ndarray (n,)
+    """
+    import clarabel
+
+    A = sp.csc_matrix(A)
+    b = np.asarray(b, dtype=float).ravel()
+    m, n = A.shape
+
+    # Quadratic cost on residuals only: 0.5 [x; r]' P [x; r], with P = blkdiag(0, 2I).
+    P = sp.block_diag([csc_matrix((n, n)), 2 * eye(m)], format='csc')
+    q = np.zeros(n + m)
+
+    # Equality constraints (zero cone): A x - r = b (and C x = d).
+    rows = [sp.hstack([A, -eye(m)])]
+    rhs = [b]
+    if C is not None:
+        C = sp.csr_matrix(C)
+        rows.append(sp.hstack([C, csc_matrix((C.shape[0], m))]))
+        rhs.append(np.asarray(d, dtype=float).ravel())
+    n_eq = sum(r.shape[0] for r in rows)
+
+    # Non-negativity (nonnegative cone): -x + s = 0, s >= 0.
+    rows.append(sp.hstack([-eye(n), csc_matrix((n, m))]))
+    rhs.append(np.zeros(n))
+
+    Acon = sp.vstack(rows, format='csc')
+    bcon = np.concatenate(rhs)
+    cones = [clarabel.ZeroConeT(n_eq), clarabel.NonnegativeConeT(n)]
+
+    settings = clarabel.DefaultSettings()
+    settings.verbose = False
+    settings.tol_gap_abs = settings.tol_gap_rel = settings.tol_feas = tol
+
+    sol = clarabel.DefaultSolver(P, q, Acon, bcon, cones, settings).solve()
+    status = str(sol.status)
+    if not status.endswith('Solved'):  # accepts Solved and AlmostSolved
+        warnings.warn(f'Clarabel did not converge (status: {status}).')
+
+    return np.maximum(np.asarray(sol.x[:n]), 0)  # remove round-off negatives
 
 
 def get_init(A, b, d, d_star):
@@ -82,7 +145,9 @@ def lsq(A, b, method=None, C=None, d=None, Lx=None):
     b       : array-like
               Data vector
     method  : str, optional
-              Solver to use. Options: 'non-neg', 'interior-point', ...
+              Solver to use. Default is 'clarabel' (sparse interior point,
+              non-negative). Others: 'osqp' (via cvxpy), 'osqp0', 'nnls',
+              'spsolve', 'lsqr', 'lsq_linear', ...
     C       : array-like or sparse matrix
               Linear constraint matrix
     d       : array-like
@@ -92,8 +157,8 @@ def lsq(A, b, method=None, C=None, d=None, Lx=None):
     x       : array-like
               Regularized estimate
     """
-    if method == None:
-        method = 'osqp'
+    if method is None:
+        method = 'clarabel'
 
     # Objective function for some optimization methods.
     def objective_func(x, A, b):
@@ -104,7 +169,13 @@ def lsq(A, b, method=None, C=None, d=None, Lx=None):
         return np.sum(residuals**2, axis=1)
 
     # --------------- LEAST-SQUARES METHODS ---------------- #
-    if method == 'nnls':
+    if method == 'clarabel':
+        if Lx is not None:  # append prior rows, as in the augmented system
+            A = sp.vstack([sp.csr_matrix(A), Lx])
+            b = np.concatenate([np.asarray(b, dtype=float).ravel(), np.zeros(Lx.shape[0])])
+        x = lsq_clarabel(A, b, C=C, d=d)
+
+    elif method == 'nnls':
         A = A.todense()
         x = nnls(A, b)[0]
         
@@ -127,6 +198,7 @@ def lsq(A, b, method=None, C=None, d=None, Lx=None):
                      bounds=[(0, None)] * A.shape[1], method=method).x
 
     elif method in ['osqp0']:
+        import osqp
         m, n = A.shape
         
         # Setup the Quadratic Program: 0.5*x'Px + q'x

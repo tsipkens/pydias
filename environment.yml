@@ -11,5 +11,6 @@ dependencies:
   - ipython
   - jupyter
   - tqdm
-  - cvxpy
+  - clarabel  # default non-negative least-squares solver (odias.invert.lsq)
+  - cvxpy     # optional, for method='osqp' in odias.invert.lsq
   - tabulate
