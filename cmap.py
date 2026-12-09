@@ -7,9 +7,6 @@ from matplotlib.colors import LinearSegmentedColormap
 import matplotlib.cm as cm
 import seaborn as sns
 
-def textdone(lineend=''):
-    print('\033[32m' + ' < DONE!' + '\033[0m' + lineend)
-
 def textblue(txt):
     """
     Print blue text (for headings).

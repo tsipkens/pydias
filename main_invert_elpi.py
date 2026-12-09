@@ -19,8 +19,9 @@ d = np.logspace(np.log10(10), np.log10(1e5), 300)
 # Properties and calculations
 prop = props.elpi()
 
-# ELPI kernels return the matrix and the nominal cut-points (d_star)
-A, d_star = tfer.elpi(d, prop)
+# ELPI kernel and the nominal cut-points (d_star)
+A = tfer.elpi(d, prop)
+d_star = prop['d50']
 
 
 # Parameters for data generation

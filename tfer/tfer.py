@@ -1,568 +1,582 @@
+"""
+Transfer functions for aerosol classifiers and charging.
+
+Conventions:
+- Setpoint objects store quantities in SI units (e.g., m_star in kg, da_star in m).
+- Evaluation points are in "convenient" units: diameters in nm and masses in fg.
+- Transfer functions return Lambda with shape (n_setpoints, n_points) or, for
+  functions that depend on charge state, (n_setpoints, n_points, n_charges).
+"""
+
+import warnings
 
 import numpy as np
 
 from scipy.special import erf
-from scipy.optimize import fsolve, fmin, minimize
+from scipy.optimize import fsolve, brentq
 from scipy.integrate import odeint
-from scipy.sparse import csr_matrix
 
-import os
 from tqdm import tqdm
-
-from tabulate import tabulate # used to show lists of dictionaries (e.g., for setpoint info)
 
 from autils import autils, props
 
 
+# NOTE: Physical constants are defined locally in each model, using the values from
+# the original implementations, so that results are reproducible. These differ
+# slightly between models and from CODATA values (< 1e-5 relative; ~0.5% for Fuchs).
+
+# Constants for the Fuchs charging model: elementary charge [C], Boltzmann constant [J/K],
+# Coulomb constant [N m^2/C^2], and Avogadro's number [1/mol].
+_FUCHS_CONSTANTS = (1.6e-19, 1.38e-23, 9e9, 6.023e23)
+
+
+#== Shape helpers =================================================#
+def _row(x):
+    """Reshape input to a row vector (1 x n)."""
+    return np.reshape(np.asarray(x, dtype=float), (1, -1))
+
+def _col(x):
+    """Reshape input to a column vector (n x 1)."""
+    return np.reshape(np.asarray(x, dtype=float), (-1, 1))
+
+
+#== Setpoints =====================================================#
 class Setpoint(autils.ComputedProperties):
-    e = 1.60218e-19  # elementary charge [C]
+    """
+    One or more classifier setpoints, for a PMA (type='pma') or AAC (type='aac').
+
+    All quantities are in SI units (e.g., m_star in kg, da_star in m).
+    Missing setpoint parameters are computed from those that are given, e.g.:
+        Setpoint(prop_pma, m_star=m_star, Rm=3)
+        Setpoint(prop_pma, V=V, omega=omega)
+        Setpoint(prop_aac, type='aac', da_star=da_star)
+
+    Access:
+        sp['V']  -> column vector (n x 1), as used by the transfer functions.
+        sp.V     -> 1D array.
+        sp[idx]  -> new Setpoint containing a subset of setpoints
+                    (idx is an integer, slice, index array, or boolean mask).
+        sp.n     -> number of setpoints.
+
+    PMA keys:
+        m_star, Rm, V, omega (angular speed at rc), omega1, omega2,
+        alpha, beta, m_max, m_star_fg (m_star in fg)
+    AAC keys:
+        da_star, tau_star, omega, Qsh, Qexh, Rt, Rs
+    """
 
     def __init__(self, prop, type='pma', **kwargs):
-        """
-        Single setpoint.
+        # Convert inputs to 1D float arrays (e.g., handles lists and pandas Series).
+        kwargs = {k: (None if v is None else np.atleast_1d(np.asarray(v, dtype=float)).ravel())
+                  for k, v in kwargs.items()}
 
-        Parameters
-        ----------
-        prop : dict
-            Analyzer properties (geometry, Q, L, T, p, etc.).
-        kwargs : dict
-            Setpoint parameters. Possible keys:
-                - m_star : float, mass in kg
-                - Rm     : float, resolution
-                - omega1 : float, angular speed of inner electrode
-                - omega  : float, angular speed at rc
-                - V      : float, voltage
+        # By default, the AAC setpoint uses the flows in prop.
+        if type == 'aac' and all(kwargs.get(k) is None for k in ['Qsh', 'Qexh', 'Rt']):
+            kwargs['Qsh'] = np.atleast_1d(prop['Qsh'])
+            kwargs['Qexh'] = np.atleast_1d(prop['Qexh'])
 
-        NOTE: ComputedProperties class allows for dictionary-like access and
-        allows for updating of properties using a dictionary of functions.
-        """
-
-        # Collect all non-None kwargs and match sizes.
-        # This allows inputs to be different sizes.
         super().__init__(**kwargs)  # use of ComputedProperties class
         self.prop = prop
         self.type = type
         self.toignore = ['toignore', 'prop', 'type']
 
-        self.check_lengths()  # check that inputs are the same lengths
-
+        self.check_lengths()  # broadcast inputs to the same length
         self._solve()  # compute missing parameters
 
-    # --- override __getitem__ to add dim ---
+    # --- Access ---
     def __getitem__(self, key):
+        if not isinstance(key, str):  # then select a subset of setpoints
+            return self._subset(key)
         out = super().__getitem__(key)
         if isinstance(out, np.ndarray):
             out = np.expand_dims(out, 1)
         return out
 
-    # --- computation logic ---
+    @property
+    def n(self):
+        """Number of setpoints."""
+        return max(np.size(v) for k, v in self.data.items()
+                   if k not in self.toignore and v is not None)
+
+    def _subset(self, idx):
+        if np.isscalar(idx):
+            idx = [idx]
+        new = Setpoint.__new__(Setpoint)
+        autils.ComputedProperties.__init__(new, **{
+            k: (v if (k in self.toignore or v is None) else np.atleast_1d(v)[idx])
+            for k, v in self.data.items()})
+        new.toignore = list(self.toignore)
+        return new
+
+    def unique(self, tol=1e-4):
+        """
+        Find unique setpoints (to a relative tolerance of tol).
+
+        Returns
+        -------
+        Setpoint
+            Unique setpoints (exact values from the first occurrence of each).
+        np.ndarray
+            Index such that sp_unique[idx] reproduces the original setpoints.
+        """
+        _, idx = super().unique(tol)
+        _, first = np.unique(idx, return_index=True)
+        return self[first], idx
+
+    # --- Computation logic ---
     def _solve(self):
-        # Create local copies of variables.
-        prop = self.prop
-        e = self.e
-
-        # ---------------------------------------------------------------- #
         if self.type == 'pma':
-            # Special code for resolution input.
-            Rm = self.data.get('Rm')
-
-            if Rm is not None:
-                n_B = get_nb(self.m_star, prop)  # m_star is a required input here
-                B_star, _, _ = autils.mp2zp(self.m_star, prop, 1, prop['T'], prop['p'])
-                m_max = self.m_star * (1/Rm + 1)
-                self.omega = np.sqrt(
-                    prop['Q'] / (self.m_star * B_star * 2*np.pi * prop['rc']**2 * prop['L'] *
-                            ((m_max/self.m_star)**(n_B+1) - (m_max/self.m_star)**n_B))
-                )
-
-            # Define conversion functions.
-            funcs = {
-                'omega1': lambda omega: omega / ((prop['r_hat']**2 - prop['omega_hat'])/(prop['r_hat']**2 - 1) + 
-                                                prop['r1']**2*(prop['omega_hat'] - 1)/((prop['r_hat']**2 - 1)*prop['rc']**2)),
-                'alpha': lambda omega1: omega1 * (prop['r_hat']**2 - prop['omega_hat']) / (prop['r_hat']**2 - 1),
-                'beta': lambda omega1: omega1 * prop['r1']**2 * (prop['omega_hat'] - 1) / (prop['r_hat']**2 - 1),
-                'omega': lambda alpha, beta, r: alpha + beta/r**2, 
-                'omega2': lambda alpha, beta: alpha + beta / (prop['r2'] ** 2),
-                'V': lambda m_star, alpha, beta: m_star * np.log(1/prop['r_hat'])/e * (alpha*prop['rc'] + beta/prop['rc'])**2,
-                'm_star': lambda V, alpha, beta: V / (np.log(1/prop['r_hat'])/e * (alpha*prop['rc'] + beta/prop['rc'])**2),
-                'm_star_fg': lambda m_star: m_star * 1e18,
-            }
-
-            # --- GET MISSING VALUES ---
-            self.apply_functions(funcs)  # apply functions iteratively to fill class
-            # ---------------------------
-
-            # Fill resolution if missing
-            if self.Rm is None:
-                Bmax = autils.mp2dm(self.m_star, prop)
-                self.Rm = 2*np.pi*prop['rc']**2*self.omega**2*Bmax*prop['L']/prop['Q']
-                for _ in range(3):  # refine iteratively
-                    Bmax = autils.mp2dm(self.m_star*(1 + 1/self.Rm), prop)
-                    self.Rm = 2*np.pi*prop['rc']**2*self.omega**2*Bmax*prop['L']/prop['Q']
-            else:  # make sure Rm is a vector
-                self.Rm = np.ones_like(self.m_star) * self.Rm
-
-        # ---------------------------------------------------------------- #
+            self._solve_pma()
         elif self.type == 'aac':
-            # Special code for required inputs.
-            prop['del'] = (prop['Qs'] - prop['Qa']) / (prop['Qs'] + prop['Qa'])
-            prop['bet'] = (prop['Qs'] + prop['Qa']) / (prop['Qsh'] + prop['Qexh'])
-
-            if np.all(prop['del'] == prop['del'][0]):
-                prop['del'] = prop['del'][0]
-            if np.all(prop['bet'] == prop['bet'][0]):
-                prop['bet'] = prop['bet'][0]
-
-            # Compute resolution
-            prop['Rt'] = 1 / prop['bet']
-            
-            # Pre-compute other properties.
-            A = np.pi * (prop['r2'] + prop['r1'])**2 * prop['L']
-
-            T = prop['T']
-            p = prop['p']
-            mu = autils.mu(T=T, p=p)
-
-            dcc = lambda da_star: (autils.cc(da_star + 1e-12) - autils.cc(da_star - 1e-12)) / (2 * 1e-12)
-
-            # Define conversion functions.
-            funcs = {
-                'da_star': lambda tau_star: calc_d_star(tau_star, mu),
-                'tau_star': lambda da_star: autils.cc(da_star) * 1e3 * da_star**2 / (18 * mu),
-                'Qexh': lambda Qsh: Qsh,  # if not given as input, default back
-                'Qsh': lambda Qexh: Qexh,
-                'omega': lambda tau_star, Qsh, Qexh: np.sqrt((Qsh + Qexh) / (A * tau_star)),
-                'Rt': lambda Qsh, Qexh: (Qsh + Qexh) / (prop['Qs'] + prop['Qa']), 
-                'Qsh': lambda Rt: Rt * (prop['Qs'] + prop['Qa']) / 2,
-                'Rs': lambda da_star, tau_star, Rt: Rt * da_star / tau_star * (1e3 * da_star / (18 * mu) * (da_star * dcc(da_star) + 2 * autils.cc(da_star))),
-            }
-
-            # --- GET MISSING VALUES ---
-            self.apply_functions(funcs)  # apply functions iteratively to fill class
-            # ---------------------------
-
-        # ---------------------------------------------------------------- #
+            self._solve_aac()
         else:
-            print('Classifier not available in Setpoint.')
-            pass
-    
+            raise ValueError(f"Classifier type '{self.type}' not available in Setpoint.")
 
-def unpack(sp):
+    def _solve_pma(self):
+        prop = self.prop
+        r1, r2, rc, r_hat, omega_hat = prop['r1'], prop['r2'], prop['rc'], prop['r_hat'], prop['omega_hat']
+
+        # Constants relating omega1 to alpha and beta.
+        c_alpha = (r_hat ** 2 - omega_hat) / (r_hat ** 2 - 1)
+        c_beta = r1 ** 2 * (omega_hat - 1) / (r_hat ** 2 - 1)
+        e = 1.60218e-19  # elementary charge [C]
+        c_V = np.log(1 / r_hat) / e  # relates m_star to V
+
+        # Special code for resolution input.
+        Rm = self.data.get('Rm')
+        m_star = self.data.get('m_star')
+        if Rm is not None and m_star is not None and self.data.get('omega') is None:
+            n_B = get_nb(m_star, prop)
+            B_star, _, _ = autils.mp2zp(m_star, prop, 1, prop['T'], prop['p'])
+            m_rat = 1 / Rm + 1  # m_max / m_star
+            self.omega = np.sqrt(prop['Q'] / (m_star * B_star * 2 * np.pi * rc ** 2 * prop['L'] *
+                                              (m_rat ** (n_B + 1) - m_rat ** n_B)))
+
+        # Define conversion functions.
+        funcs = {
+            'omega1': [
+                lambda omega: omega / (c_alpha + c_beta / rc ** 2),
+                lambda m_star, V: np.sqrt(V / (m_star * c_V)) / (c_alpha * rc + c_beta / rc),
+            ],
+            'alpha': lambda omega1: omega1 * c_alpha,
+            'beta': lambda omega1: omega1 * c_beta,
+            'omega': lambda alpha, beta: alpha + beta / rc ** 2,
+            'omega2': lambda alpha, beta: alpha + beta / r2 ** 2,
+            'V': lambda m_star, alpha, beta: m_star * c_V * (alpha * rc + beta / rc) ** 2,
+            'm_star': lambda V, alpha, beta: V / (c_V * (alpha * rc + beta / rc) ** 2),
+            'm_star_fg': lambda m_star: m_star * 1e18,
+        }
+        self.apply_functions(funcs)
+
+        # Fill resolution if missing.
+        if self.data.get('Rm') is None:
+            self.Rm, _ = get_resolution(self.m_star, self.omega, prop)
+        self.m_max = self.m_star * (1 / self.Rm + 1)
+
+    def _solve_aac(self):
+        prop = self.prop
+        A = np.pi * (prop['r2'] + prop['r1']) ** 2 * prop['L']
+        mu = autils.mu(T=prop['T'], p=prop['p'])
+        Q_aero = prop['Qs'] + prop['Qa']
+
+        def dcc(da_star):  # derivative of slip correction
+            return (autils.cc(da_star + 1e-12) - autils.cc(da_star - 1e-12)) / (2 * 1e-12)
+
+        # Define conversion functions.
+        funcs = {
+            'da_star': lambda tau_star: calc_d_star(tau_star, mu),
+            'tau_star': [
+                lambda da_star: autils.cc(da_star) * 1e3 * da_star ** 2 / (18 * mu),
+                lambda omega, Qsh, Qexh: (Qsh + Qexh) / (A * omega ** 2),
+            ],
+            'Qsh': [
+                lambda Qexh: Qexh,  # if not given as input, default back
+                lambda Rt: Rt * Q_aero / 2,
+            ],
+            'Qexh': lambda Qsh: Qsh,
+            'omega': lambda tau_star, Qsh, Qexh: np.sqrt((Qsh + Qexh) / (A * tau_star)),
+            'Rt': lambda Qsh, Qexh: (Qsh + Qexh) / Q_aero,
+            'Rs': lambda da_star, tau_star, Rt: Rt * da_star / tau_star * (
+                1e3 * da_star / (18 * mu) * (da_star * dcc(da_star) + 2 * autils.cc(da_star))),
+        }
+        self.apply_functions(funcs)
+
+
+def get_setpoint(prop, *args):
     """
-    A function to pack a list of dictionaries describing the setpoint.
+    Generate PMA setpoints from name-value pairs (legacy interface to Setpoint).
+
+    Example: sp, m_star = get_setpoint(prop, 'm_star', m_star, 'Rm', 3)
+    If only one name-value pair is given, Rm = 3 is assumed.
+
+    Returns
+    -------
+    sp : Setpoint
+    m_star : np.ndarray
+        Setpoint masses in kg.
     """
-    spo = {}
-    for key, value in sp[0].items():
-        spo[key] = np.zeros((1, len(sp)))
-        for ii in range(len(sp)):
-            if not np.size(sp[ii][key]) == 0:  # skip empty fields
-                spo[key][:,ii] = sp[ii][key]
-    
-    for key, value in spo.items():
-        spo[key] = spo[key].T
-
-    return spo
+    if len(args) == 2:  # Default Rm = 3
+        args = (*args, 'Rm', 3)
+    sp = Setpoint(prop, **dict(zip(args[0::2], args[1::2])))
+    return sp, sp.m_star
 
 
-def pack(sp):
+def get_resolution(m_star, omega, prop):
     """
-    A function to unpack a dictionary containing lists.
-    The output can be visualized using tfer.show().
+    Evaluate the PMA resolution from the setpoint mass and angular speed.
+
+    Parameters
+    ----------
+    m_star : array-like
+        Setpoint mass in kg.
+    omega : array-like
+        Angular speed at gap center.
+    prop : PMAProp
+        Properties of the particle mass analyzer.
+
+    Returns
+    -------
+    Rm : np.ndarray
+        Resolution.
+    m_max : np.ndarray
+        Approximate upper end of non-diffusing transfer function.
     """
-    n = len(next(iter(sp.values())))
-    spo = [{} for _ in range(n)]
-    for key, value in sp.items():
-        if isinstance(value, np.ndarray):
-            for ii in range(n):
-                spo[ii][key] = value[ii]
-    return spo
+    m_star, omega = np.broadcast_arrays(np.atleast_1d(m_star), np.atleast_1d(omega))
+    n_B = np.broadcast_to(get_nb(m_star, prop), m_star.shape)
+    B_star, _, _ = autils.mp2zp(m_star, prop, 1, prop['T'], prop['p'])
+    t0 = prop['Q'] / (m_star * B_star * (2 * np.pi * prop['L']) * omega ** 2 * prop['rc'] ** 2)
 
-def show(s):
-    if type(s) == dict:
-        s = [s]
+    # Solve m_rat^n_B * (m_rat - 1) = t0 for m_rat = m_max / m_star > 1.
+    m_rat = np.zeros(m_star.shape)
+    for ii in range(m_star.size):
+        fun = lambda r: r ** n_B.flat[ii] * (r - 1) - t0.flat[ii]
+        hi = 2.
+        while fun(hi) < 0 and hi < 1e12:
+            hi *= 2
+        m_rat.flat[ii] = brentq(fun, 1, hi)
 
-    header = s[0].keys()
-    rows = [si.values() for si in s]
-    print(tabulate(rows, header))
+    Rm = 1 / (m_rat - 1)
+    return Rm, m_star * m_rat
 
 
-def shape_inputs(s, s_star=None, z=None):
+def get_nb(m_star, prop):
     """
-    Input parser for transfer function methods below.
+    Evaluate the n_B constant (local slope of log mobility vs. log mass).
     """
-
-    if np.ndim(s) == 1:
-        s = np.expand_dims(s, 1).T
-    
-    if np.ndim(s_star) == 1:
-        s_star = np.expand_dims(s_star, 1)
-    
-    if np.ndim(z) == 1:
-        z = np.expand_dims(z, 1)
-
-    return s, s_star, z
+    m_high = m_star * 1.001
+    m_low = m_star * 0.999
+    B_high, _, _ = autils.mp2zp(m_high, prop, 1, prop['T'], prop['p'])
+    B_low, _, _ = autils.mp2zp(m_low, prop, 1, prop['T'], prop['p'])
+    return np.log10(B_high / B_low) / np.log10(m_high / m_low)
 
 
-#== DMA transfer function and helpers =============================#
+#== DMA transfer function =========================================#
 def dma(d_star, d, z, prop=None, opts=None):
     """
-    Calculate the transfer function OMEGA for an integer charge state of Z.
+    Evaluate the DMA transfer function for integer charge states z.
 
-    Parameters:
+    Parameters
     ----------
     d_star : array-like
-        Setpoint diameters, 1 x n1 (in nm).
+        Setpoint diameters [nm] (or voltages [V] if opts['type'] == 'V').
     d : array-like
-        Particle diameters, n2 x 1 (in nm).
-    z : int
-        Integer charge state.
-    prop_dma : dict, optional
-        Properties of the DMA (e.g., radii) as a data structure. This is the 
-        preferred method of specifying DMA properties. Defaults to properties 
-        specified by a separate `prop_dma()` function.
+        Particle mobility diameters [nm].
+    z : array-like
+        Integer charge states.
+    prop : DMAProp, optional
+        DMA properties (see autils.props.dma). Flow rates may be vectors with
+        the same length as d_star.
     opts : dict, optional
-        Options structure with the following optional fields:
-        - 'diffusion': Boolean, indicates whether to include diffusion.
-        - 'solver': String, method used to calculate diffusion.
-        - 'param': String, which parameter set to use.
+        - 'diffusion': bool, whether to include diffusion (default: True).
+        - 'solver': 'fullydeveloped' (default), 'olfert', or 'buckley'.
+        - 'type': 'd_star' (default) or 'V', the setpoint type.
 
-    Returns:
+    Returns
     -------
-    Omega : numpy.ndarray
-        The calculated transfer function.
-    Zp_tilde : numpy.ndarray, optional
-        Non-dimensional electrical mobility as a vector.
-    prop_dma : dict, optional
-        Updated properties structure, containing transfer function-specific 
-        information (e.g., DMA resolution).
-    sp : dict, optional
-        Setpoint information.
+    Omega : np.ndarray
+        Transfer function, shape (n_star, n, n_z).
 
-    Notes:
-    ------
-    - `d` should be a n2 x 1 array, and `d_star` should be 1 x n1.
-    - If any entries in `prop_dma` are vectors, they should have the same 
-      dimensions as `d_star`.
-
-    References:
+    References
     ----------
-    - Sipkens, Timothy (2018)
+    - Stolzenburg (1988); Sipkens (2018).
     - Some code adapted from Buckley et al. (2017) and Olfert group.
     """
-    #-- Parse inputs -------------------------------------------------------#
-    if opts is None:
-        opts = {}
-    opts.setdefault('solver', 'fullydeveloped')
-    opts.setdefault('diffusion', 1)
-    opts.setdefault('type', 'd_star')
+    opts = {'solver': 'fullydeveloped', 'diffusion': True, 'type': 'd_star', **(opts or {})}
+    solver = opts['solver']
 
     if prop is None:
-        prop = props.dma(opts)
-        print('\033[93m' + 'WARNING: Using default DMA dimensions and properties.' + '\033[0m')
+        warnings.warn('Using default DMA dimensions and properties.')
+        prop = props.dma()
 
-    d, d_star, z = shape_inputs(d, d_star, z)
+    z = np.atleast_1d(z).ravel()
+    d = _row(d) * 1e-9  # convert from nm to meters
+    T, p = (None, None) if solver == 'buckley' else (prop['T'], prop['p'])
+    Qc = _col(prop['Qc'])
+    log_r = np.log(prop['R2'] / prop['R1'])
 
-    d = np.array(d) * 1e-9  # convert from nm to meters for calculations
+    #-- Parse setpoint input -----------------------------------------------#
+    if opts['type'] == 'd_star':
+        _, Zp_star = autils.dm2zp(_col(d_star) * 1e-9, 1, T, p)
+        V = (Qc / ((2 * np.pi) * Zp_star * prop['L'])) * log_r
+    elif opts['type'] == 'V':
+        V = _col(d_star)  # input is actually voltage
+        Zp_star = (Qc / ((2 * np.pi) * V * prop['L'])) * log_r
+    else:
+        raise ValueError(f"Unknown DMA setpoint type: '{opts['type']}'.")
 
-    #-- Compute additional classifier properties --------------------------#
-    prop['bet'] = (prop['Qs'] + prop['Qa']) / (prop['Qc'] + prop['Qm'])
-    prop['del'] = (prop['Qs'] - prop['Qa']) / (prop['Qs'] + prop['Qa'])
+    G_DMA = _col(_dma_G(prop, solver))
 
-    prop['Rd'] = 1 / prop['bet']  # theoretical resolution
+    #-- Loop through charge states and evaluate transfer function ----------#
+    Omega = np.zeros((np.size(Zp_star), np.size(d), len(z)))
+    for ii, zi in enumerate(z):
+        Omega[:, :, ii] = _dma0(Zp_star, V, d, zi, prop, opts, G_DMA)
 
+    return Omega
+
+
+def _dma_G(prop, solver):
+    """
+    Compute the DMA diffusion parameter, G_DMA.
+    """
+    bet, dlt = np.broadcast_arrays(np.atleast_1d(prop['bet']).astype(float),
+                                   np.atleast_1d(prop['del']).astype(float))
     gam = (prop['R1'] / prop['R2']) ** 2
     kap = prop['L'] / prop['R2']  # Stolzenburg Manuscript, Eq. 9
 
-    #-- Parse setpoint input -----------------------------------------------#
-    if opts['type'] == 'd_star':  # default case
-        d_star = np.array(d_star) * 1e-9  # convert from nm to meters
+    if solver == 'buckley':  # plug flow (Stolzenburg, 1988)
+        I_gamma = (0.25 * (1 - gam**2) * (1 - gam)**2 +
+                   (5 / 18) * (1 - gam**3) * (1 - gam) * np.log(gam) +
+                   (1 / 12) * (1 - gam**4) * np.log(gam)**2) / \
+                  ((1 - gam) * (-0.5 * (1 + gam) * np.log(gam) - (1 - gam))**2)
+        return 4 * (1 + bet)**2 / (1 - gam) * (I_gamma + (2 * (1 + bet) * kap)**(-2))
 
-        if opts['solver'] == 'buckley':
-            _, Zp_star = autils.dm2zp(d_star, 1)
-        else:
-            _, Zp_star = autils.dm2zp(d_star, 1, prop['T'], prop['p'])
+    elif solver in ['olfert', 'fullydeveloped']:
+        def F(omega):  # fraction of flow inside radius omega (fully developed flow)
+            return ((1 - omega)**2 * np.log(gam) / 2 / (1 - gam) + omega * np.log(omega) + (1 - omega)) / \
+                   ((1 + gam) * np.log(gam) / 2 + (1 - gam))
 
-        V = (prop['Qc'] / ((2 * np.pi) * Zp_star * prop['L'])) * np.log(prop['R2'] / prop['R1'])
+        omega_a = np.zeros(bet.shape)
+        omega_s = np.zeros(bet.shape)
+        for ii in range(bet.size):
+            b, dl = bet[ii], dlt[ii]
+            omega_a[ii] = fsolve(lambda w: F(w) - b * (1 - dl) / 2 / (1 + b), 0.9)[0]
+            omega_s[ii] = fsolve(lambda w: (1 - F(w)) - b * (1 + dl) / 2 / (1 + b), 0.3)[0]
 
-    elif opts['type'] == 'V':
-        V = d_star  # input is actually voltage
-        Zp_star = (prop['Qc'] / ((2 * np.pi) * V * prop['L'])) * np.log(prop['R2'] / prop['R1'])
-        
-        if opts['solver'] == 'buckley':
-            d_star = autils.zp2dm(Zp_star, 1)
-        else:
-            d_star = autils.zp2dm(Zp_star, 1, prop['T'], prop['p'])
-
-    # Generate setpoint structure (for output).
-    sp = [{'d_star': d_star[:,ii], 'Zp_star': Zp_star[:,ii], 'V': V[:,ii]} for ii in range(np.size(d_star, 1))]
-
-    #-- Calculate G_DMA ----------------------------------------------------#
-    if opts['solver'] == 'buckley':
-        I_gamma = (0.25 * (1 - gam**2) * (1 - gam)**2 + (5 / 18) * (1 - gam**3) * np.log(gam)) / \
-                   ((1 - gam) * (-0.5 * (1 + gam) * np.log(gam) - (1 - gam))**2)
-        prop['G_DMA'] = 4 * (1 + prop['bet'])**2 / (1 - gam) * \
-                        (I_gamma + (2 * (1 + prop['bet']) * kap)**(-2))
-
-    elif opts['solver'] in ['olfert', 'fullydeveloped']:
-        omega_a = np.zeros(len(prop['bet']))
-        omega_s = np.zeros(len(prop['bet']))
-        
-        for ii in range(len(prop['bet'])):
-            fun_a = lambda omega: (
-                (((1 - omega)**2 * np.log(gam) / 2 / (1 - gam) + 
-                omega * np.log(omega) + (1 - omega)) / 
-                ((1 + gam) * np.log(gam) / 2 + (1 - gam)) - 
-                prop['bet'][ii] * (1 - prop['del'][ii]) / 2 / (1 + prop['bet'][ii])).item()
-            )
-            omega_a[ii] = fsolve(fun_a, 0.9)
-
-            fun_s = lambda omega: (
-                (1 - ((1 - omega)**2 * np.log(gam) / 2 / (1 - gam) + 
-                omega * np.log(omega) + (1 - omega)) / 
-                ((1 + gam) * np.log(gam) / 2 + (1 - gam))) - \
-                prop['bet'][ii] * (1 + prop['del'][ii]) / 2 / (1 + prop['bet'][ii]).item()
-            )
-            omega_s[ii] = fsolve(fun_s, 0.3)
-        
         A = (-1 / 2 * (1 + gam) * np.log(gam) - (1 - gam))**(-1)
         I_gamma = lambda omega: A**2 / (1 - gam) * (
             -omega**2 * ((1 - gam) * np.log(omega) - (1 - omega) * np.log(gam))**2 / 2 +
-            (omega**2 * (1 - gam) / 2 + omega**3 * np.log(gam) / 3) * 
-            ((1 - gam) * np.log(omega) - (1 - omega) * np.log(gam)) + 
+            (omega**2 * (1 - gam) / 2 + omega**3 * np.log(gam) / 3) *
+            ((1 - gam) * np.log(omega) - (1 - omega) * np.log(gam)) +
             (1 - omega**2) * (1 - gam)**2 / 4 +
-            5 * (1 - omega**3) * (1 - gam) * np.log(gam) / 18 + 
+            5 * (1 - omega**3) * (1 - gam) * np.log(gam) / 18 +
             (1 - omega**4) * (np.log(gam))**2 / 12
         )
-        
-        G_o_corr = (4 * (1 + prop['bet'])**2) * \
-                    (I_gamma(omega_s) - I_gamma(omega_a)) / (1 - gam) + \
-                    (omega_a - omega_s) / kap**2
-        prop['G_DMA'] = G_o_corr * np.log(prop['R2'] / prop['R1'])
-    
-    #-- Loop through charge states and evaluate transfer function ----------#
-    Omega = np.zeros((np.size(d_star), np.size(d), len(z)))
-    Zp_tilde = np.zeros((np.size(d_star), np.size(d), len(z)))
-    
-    for ii in range(len(z)):
-        Omega[:, :, ii], Zp_tilde[:, :, ii] = tfer_dma0(Zp_star, V, d, z[ii], prop, opts)
-    
-    return Omega, Zp_tilde, prop, sp
 
-def tfer_dma0(Zp_star, V, d, z, prop, opts):
+        G_o_corr = (4 * (1 + bet)**2) * (I_gamma(omega_s) - I_gamma(omega_a)) / (1 - gam) + \
+                   (omega_a - omega_s) / kap**2
+        return G_o_corr * np.log(prop['R2'] / prop['R1'])
+
+    raise ValueError(f"Unknown DMA solver: '{solver}'.")
+
+
+def _dma0(Zp_star, V, d, z, prop, opts, G_DMA):
     """
-    Evaluate transfer function for a single charge state.
+    Evaluate the DMA transfer function for a single charge state.
     """
-    kb = 1.38064852e-23  # Boltzmann constant [m^2 kg s^-2 K^-1]
-    e = 1.6022E-19  # electron charge [C]
+    kB = 1.38064852e-23  # Boltzmann constant [J/K]
+    e = 1.6022e-19  # elementary charge [C]
+
+    bet, dlt = _col(prop['bet']), _col(prop['del'])
 
     if opts['solver'] == 'buckley':
-        _, Zp = autils.dm2zp(d, z)
+        B, Zp = autils.dm2zp(d, z)
     else:
-        _, Zp = autils.dm2zp(d, z, prop['T'], prop['p'])
-    
+        B, Zp = autils.dm2zp(d, z, prop['T'], prop['p'])
+
     Zp_tilde = Zp / Zp_star
 
     if opts['diffusion']:
         if opts['solver'] == 'buckley':
-            sigma = np.sqrt(prop['G_DMA'] * 2 * np.pi * prop['L'] * prop['D'](Zp) / prop['Qc'])
+            D = kB * prop['T'] * B  # diffusion coefficient
+            sigma = np.sqrt(G_DMA * 2 * np.pi * prop['L'] * D / _col(prop['Qc']))
         else:
-            sigma_star = np.sqrt((kb * prop['T']) / (z * e * V) * prop['G_DMA'])
+            sigma_star = np.sqrt((kB * prop['T']) / (z * e * V) * G_DMA)
             sigma = np.sqrt(sigma_star**2 * Zp_tilde)
 
         epsilon = lambda x: x * erf(x) + np.exp(-x**2) / np.sqrt(np.pi)
 
-        Omega = sigma / (np.sqrt(2) * prop['bet'] * (1 - prop['del'])) * (
-            epsilon((Zp_tilde - 1 - prop['bet']) / np.sqrt(2) / sigma) +
-            epsilon((Zp_tilde - 1 + prop['bet']) / np.sqrt(2) / sigma) -
-            epsilon((Zp_tilde - 1 - prop['bet'] * prop['del']) / np.sqrt(2) / sigma) -
-            epsilon((Zp_tilde - 1 + prop['bet'] * prop['del']) / np.sqrt(2) / sigma)
+        Omega = sigma / (np.sqrt(2) * bet * (1 - dlt)) * (
+            epsilon((Zp_tilde - 1 - bet) / np.sqrt(2) / sigma) +
+            epsilon((Zp_tilde - 1 + bet) / np.sqrt(2) / sigma) -
+            epsilon((Zp_tilde - 1 - bet * dlt) / np.sqrt(2) / sigma) -
+            epsilon((Zp_tilde - 1 + bet * dlt) / np.sqrt(2) / sigma)
         )
 
     else:
-        Omega = 1 / (2 * prop['bet'] * (1 - prop['del'])) * (
-            np.abs(Zp_tilde - 1 + prop['bet']) +
-            np.abs(Zp_tilde - 1 - prop['bet']) -
-            np.abs(Zp_tilde - 1 + prop['bet'] * prop['del']) -
-            np.abs(Zp_tilde - 1 - prop['bet'] * prop['del'])
+        Omega = 1 / (2 * bet * (1 - dlt)) * (
+            np.abs(Zp_tilde - 1 + bet) +
+            np.abs(Zp_tilde - 1 - bet) -
+            np.abs(Zp_tilde - 1 + bet * dlt) -
+            np.abs(Zp_tilde - 1 - bet * dlt)
         )
 
     Omega = np.maximum(Omega, 0)
     Omega[Omega < (1e-7 * np.max(Omega))] = 0
 
-    return Omega, Zp_tilde
+    return Omega
 
 
-#== For charging ==================================================#
+#== Charging ======================================================#
+# Coefficients from Wiedensohler (1988), columns are z = -2, ..., 2.
+_A_WIEDENSOHLER = np.array([
+    [-26.3328, -2.3197, -0.0003, -2.3484, -44.4756],
+    [35.9044, 0.6175, -0.1014, 0.6044, 79.3772],
+    [-21.4608, 0.6201, 0.3073, 0.4800, -62.8900],
+    [7.0867, -0.1105, -0.3372, 0.0013, 26.4492],
+    [-1.3088, -0.1260, 0.1023, -0.1553, -5.7480],
+    [0.1051, 0.0297, -0.0105, 0.0320, 0.5049]])
+
+# Coefficients from Gopalakrishnan et al., columns are z = -2, ..., 2.
+_A_GOPAL = {
+    'conducting': np.array([
+        [-45.405, -7.8696, -0.3880, -8.0157, -40.714],
+        [20.049, 3.1036, 0.4545, 3.2536, 17.487],
+        [-3.0570, -0.4557, -0.1634, -0.5018, -2.6146],
+        [0.1534, 0.0187, 0.0091, 0.0223, 0.1282]]),
+    'nonconducting': np.array([
+        [-63.185, -16.801, -1.212, -16.704, -71.051],
+        [26.833, 7.5947, 1.1068, 7.5438, 31.209],
+        [-3.8723, -1.1975, -0.2934, -1.1938, -4.6696],
+        [0.1835, 0.0590, 0.0169, 0.0589, 0.2301]]),
+}
+
+
 def charger(d, z=None, model='hybrid', T=298, opts=None):
     """
-    Calculates the fraction of particles with a specific integer charge state.
+    Calculate the fraction of particles with a specific integer charge state.
 
-    Parameters:
+    Parameters
     ----------
-    d : np.ndarray
+    d : array-like
         Particle diameter [nm].
-    z : np.ndarray, optional
-        Integer particle charge state, default is np.arange(0, 7).
+    z : array-like, optional
+        Integer particle charge states, default is 0, -1, ..., -6.
+    model : str, optional
+        Model to use:
+        - 'hybrid' (default): Gopalakrishnan for |z| < 3, Wiedensohler otherwise.
+        - 'fuchs': Fuchs limiting-sphere model with birth-death charging.
+        - A string of 'g' (Gopalakrishnan) and 'w' (Wiedensohler) characters,
+          either one per charge state or a single character for all.
     T : float, optional
         Temperature in Kelvin, default is 298 K.
-    model : str, optional
-        String specifying which model to use, default is 'hybrid'.
-    opt : dict, optional
-        Additional options for models.
+    opts : dict, optional
+        - 'conduction': 1 (default) for conducting particles, otherwise non-conducting.
+        - 'eps': dielectric constant, for Fuchs model (default: 13.5).
+        - 'nit': ion-time product [ion·s/m3], for Fuchs model (default: 1.01e13).
 
-    Returns:
+    Returns
     -------
     fn : np.ndarray
-        Fraction of particles with specific integer charge.
-    qbar : np.ndarray
-        Average charge on particles.
-    model : str
-        Model used.
+        Fraction of particles with each charge, shape (n_d, n_z).
     """
+    opts = opts or {}
 
-    d, _, z = shape_inputs(d, None, z)
-
-    # Parse inputs
     if z is None:
-        z = -np.expand_dims(np.arange(0, 7), 1)  # Default charge states 0 to 6
-    else:
-        z = np.asarray(z)
+        z = -np.arange(0, 7)  # Default charge states 0 to -6
+    z = np.rint(np.asarray(z)).astype(int).reshape(-1, 1)  # column vector
+    nz = z.shape[0]
 
-    # Assign character vector for hybrid case
-    if model == 'hybrid':
-        model = ''
-        for ii in range(np.size(z)):
-            if abs(z[ii,0]) < 3:
-                model = model + 'g'
-            else:
-                model = model + 'w'
-    model = model.lower()
+    d = _row(d) * 1e-9  # convert from nm to m
+    fn = np.zeros((nz, d.shape[1]))
 
-    if opts is None:
-        opts = {}
-
-    # Convert diameter from nm to m
-    d = d * 1e-9
-
-    # Constants
-    e = 1.602177e-19  # Elementary charge
-    epi = 8.85418e-12  # Dielectric constant for air [F/m]
-    kB = 1.38065e-23  # Boltzmann constant
-    Z_Z = 0.875  # Ion mobility ratio (Wiedensohler, 1988)
-
-    vec_z, vec_d = np.meshgrid(z, d, indexing='ij')  # Create grid for d and z
-    fn = np.zeros_like(vec_d)
-
-    # Select model
-    indw = np.array([s == 'w' for s in model])
-    if np.any(indw):
-        # Wiedensohler model
-        ind_small_z = np.squeeze(np.abs(z) < 3) & indw
-
-        a = np.array([[-26.3328, -2.3197, -0.0003, -2.3484, -44.4756],
-                      [35.9044, 0.6175, -0.1014, 0.6044, 79.3772],
-                      [-21.4608, 0.6201, 0.3073, 0.4800, -62.8900],
-                      [7.0867, -0.1105, -0.3372, 0.0013, 26.4492],
-                      [-1.3088, -0.1260, 0.1023, -0.1553, -5.7480],
-                      [0.1051, 0.0297, -0.0105, 0.0320, 0.5049]])
-
-        if np.any(ind_small_z):
-            exponent = np.zeros_like(d)
-            for ii in range(6):
-                exponent = exponent + a[ii, z[ind_small_z] + 2] * (np.log10(d * 1e9) ** ii)
-            fn[ind_small_z, :] = 10 ** exponent
-            
-            fn[(d < 20e-9) & np.abs(z == 2) & indw] = 0  # zero some specific cases
-
-        ind_large_z = np.squeeze(np.abs(z) >= 3) & indw
-        if np.any(ind_large_z):
-            fn[ind_large_z, :] = (e / np.sqrt(4 * np.pi * epi * kB * T * vec_d[ind_large_z, :])) * np.exp(
-                -(vec_z[ind_large_z, :] - (2 * np.pi * epi * kB * T * np.log(Z_Z) * vec_d[ind_large_z, :] / e ** 2)) ** 2
-                / (4 * np.pi * epi * kB * T * vec_d[ind_large_z, :] / e ** 2)
-            )
-            fn[(d < 69.78e-9) & np.expand_dims(ind_large_z, 1)] = 0
-            fn[fn <= 6e-5] = 0
-
-    indg = np.array([s == 'g' for s in model])
-    if np.any(indg):
-        # Gopalakrishnan model
-        ind_small_z = np.squeeze((np.abs(z) < 3)) & indg
-        if np.any(ind_small_z):
-            cond = opts.get('conduction', 1)
-            a = get_a(cond)
-
-            exponent = np.zeros_like(d)
-            for ii in range(4):
-                exponent = exponent + a[ii, z[ind_small_z] + 2] * (np.log(d * 1e9) ** ii)
-            fn[ind_small_z, :] = np.exp(exponent)
-    
-    eps = opts.get('eps', 13.5)  # dielectric constant (default is from T. Johnson)
-    nit = opts.get('nit', 1.01e13)  # ion·s/m3
+    #-- Fuchs model ----------------------------------------------------#
     if model == 'fuchs':
+        eps = opts.get('eps', 13.5)  # dielectric constant (default is from T. Johnson)
+        nit = opts.get('nit', 1.01e13)  # ion·s/m3
+        zmax = int(max(80, np.round(np.max(z) * 1.2)))
         print('Running Fuchs model:')
-        for ii in tqdm(range(np.size(d))):
-            pz, qbar = fuchs(d[:,ii][0], max(80, np.round(max(z) * 1.2)), T, 1, nit, eps)
-            fn[:, ii] = pz[z[:,0]]
+        for ii in tqdm(range(d.shape[1])):
+            pz, _ = fuchs(d[0, ii], zmax, T, 1, nit, eps)
+            fn[:, ii] = pz[z[:, 0]]
         autils.textdone()
+        return fn.T
 
-    # Calculate qbar
-    qbar = np.sum(fn * z, axis=0) / np.sum(fn, axis=0)
+    #-- Gopalakrishnan / Wiedensohler models ---------------------------#
+    if model == 'hybrid':
+        model = ''.join(np.where(np.abs(z[:, 0]) < 3, 'g', 'w'))
+    model = model.lower()
+    if len(model) == 1:
+        model = model * nz
+    if len(model) != nz or any(c not in 'gw' for c in model):
+        raise ValueError(f"Invalid charging model: '{model}'.")
 
-    # Li model can be added similarly
+    models = np.array(list(model))
+    small_z = np.abs(z[:, 0]) < 3
 
-    fn = fn.T
+    # Wiedensohler model (Wiedensohler, 1988; Gunn for |z| >= 3)
+    ind = small_z & (models == 'w')
+    if np.any(ind):
+        log_d = np.log10(d * 1e9)
+        exponent = sum(_A_WIEDENSOHLER[ii, z[ind] + 2] * log_d ** ii for ii in range(6))
+        fn[ind, :] = 10 ** exponent
+        fn[(np.abs(z) == 2) & (models == 'w')[:, None] & (d < 20e-9)] = 0  # outside range of fit
 
-    return fn, qbar, model
+    ind = ~small_z & (models == 'w')
+    if np.any(ind):
+        e = 1.602177e-19  # elementary charge [C]
+        epi = 8.85418e-12  # dielectric constant for air [F/m]
+        kB = 1.38065e-23  # Boltzmann constant [J/K]
+        Z_Z = 0.875  # Ion mobility ratio (Wiedensohler, 1988)
+        c = 2 * np.pi * epi * kB * T * d / e ** 2  # variance of the charge distribution
+        fn[ind, :] = 1 / np.sqrt(2 * np.pi * c) * np.exp(-(z[ind] - c * np.log(Z_Z)) ** 2 / (2 * c))
+        fn[ind[:, None] & (d < 69.78e-9)] = 0
+        fn[fn <= 6e-5] = 0
 
-def get_a(cond):
+    # Gopalakrishnan model, |z| < 3
+    ind = small_z & (models == 'g')
+    if np.any(ind):
+        a = _A_GOPAL['conducting' if opts.get('conduction', 1) == 1 else 'nonconducting']
+        log_d = np.log(d * 1e9)
+        exponent = sum(a[ii, z[ind] + 2] * log_d ** ii for ii in range(4))
+        fn[ind, :] = np.exp(exponent)
+
+    return fn.T
+
+
+def mean_charge(fn, z):
     """
-    Coefficients from Gopalakrishnan et al.
-    
-    Parameters:
-    ----------
-    cond : int
-        Conduction mode, 1 for conducting, else non-conducting.
-
-    Returns:
-    -------
-    a : np.ndarray
-        Coefficients matrix.
+    Average charge given charge fractions fn (n_d x n_z) for charge states z.
     """
-    if cond == 1:  # Conducting values
-        return np.array([[-45.405, -7.8696, -0.3880, -8.0157, -40.714],
-                         [20.049, 3.1036, 0.4545, 3.2536, 17.487],
-                         [-3.0570, -0.4557, -0.1634, -0.5018, -2.6146],
-                         [0.1534, 0.0187, 0.0091, 0.0223, 0.1282]])
-    else:  # Non-conducting values
-        return np.array([[-63.185, -16.801, -1.212, -16.704, -71.051],
-                         [26.833, 7.5947, 1.1068, 7.5438, 31.209],
-                         [-3.8723, -1.1975, -0.2934, -1.1938, -4.6696],
-                         [0.1835, 0.0590, 0.0169, 0.0589, 0.2301]])
+    z = _row(z)
+    return np.sum(fn * z, axis=1) / np.sum(fn, axis=1)
 
 
-# Constants for Fuchs evaluation
-e = 1.6e-19  # electron charge (C)
-k = 1.38e-23  # Boltzmann constant (J/K)
-KE = 9e9  # Coulomb constant (N*m^2/C^2)
-Na = 6.023e23  # Avogadro's number (mol^-1)
-
+#-- Fuchs charging model ---------------------------------------------#
 def fuchs(d, zmax, T, P, nit, eps):
+    """
+    Fuchs limiting-sphere charging for a single diameter d [m].
+    Returns the charge distribution and mean charge.
+    """
     b = fuchs_sub(zmax, T, d, P, eps)
     init_dist = ecd(d, T, zmax)  # equilibrium charge distribution
     Z = birth_death(b, nit, init_dist)
-    
+
     dist = Z[-1, 1:]
-    partition = np.sum(dist)
-    probs = dist / partition
+    probs = dist / np.sum(dist)
 
     # Remove negative probabilities due to rounding
     probs[probs < 0] = 0
-    
+
     zmean = np.sum((np.arange(len(probs)) * probs))
 
     return probs, zmean
 
+
 def fuchs_sub(nmax, T, dp, P, epsilon):
+    """
+    Combination coefficients from Fuchs limiting-sphere theory.
+    """
+    e, kB, KE, N_A = _FUCHS_CONSTANTS
     a = dp / 2  # convert particle diameter to radius in meters
 
     # ION PROPERTIES
@@ -570,9 +584,9 @@ def fuchs_sub(nmax, T, dp, P, epsilon):
     mg = 0.029  # air molecular weight (kg/mol)
     Z = 0.00014  # electrical mobility of ion (m^2/Vs)
     Zi = Z / P  # electrical mobility at pressure P
-    D = k * T * Zi / e  # diffusion coefficient (m^2/s)
-    ci = np.sqrt(8 * k * T * Na / np.pi / mi)  # mean speed of ions (m/s)
-    li = 1.329 * Zi / e * np.sqrt(k * T * mi * mg / (mi + mg) / Na)  # ionic mean free path
+    D = kB * T * Zi / e  # diffusion coefficient (m^2/s)
+    ci = np.sqrt(8 * kB * T * N_A / np.pi / mi)  # mean speed of ions (m/s)
+    li = 1.329 * Zi / e * np.sqrt(kB * T * mi * mg / (mi + mg) / N_A)  # ionic mean free path
 
     K = (epsilon - 1) / (epsilon + 1)
 
@@ -590,15 +604,14 @@ def fuchs_sub(nmax, T, dp, P, epsilon):
             return np.ones_like(n) * np.finfo(np.float64).max  # handle inf values
         r = a / x
         pot = KE * (e**2) * ((n / r) - K * ((a**3) / (2 * (r**2) * (r**2 - (a**2)))))
-        out = np.exp(pot / k / T)
-        return out
+        return np.exp(pot / kB / T)
 
     PSI = odeint(int_fun, np.zeros_like(n), np.linspace(a/delta/1000, a/delta, 800))[-1]
 
     pot1 = KE * (e**2) * ((n[np.newaxis].T / delta) - K * ((a**3) / (2 * (delta**2) * (delta**2 - (a**2)))))
     pot2 = KE * (e**2) * ((n[np.newaxis].T / r[np.newaxis]) - K * ((a**3) / (2 * (r**2) * (r**2 - (a**2)))))
-    impfac = (r**2) * (1 + (2/(3 * k * T)) * (pot1 - pot2))
-    
+    impfac = (r**2) * (1 + (2/(3 * kB * T)) * (pot1 - pot2))
+
     bmsqrd = np.min(impfac, axis=1)
     gam = bmsqrd / delta**2
     valid_gam = (gam > 0) & (gam <= 1)
@@ -607,24 +620,30 @@ def fuchs_sub(nmax, T, dp, P, epsilon):
     b = np.zeros_like(gam)
     b[valid_gam] = ((4 * np.pi * a * D) /
                     ((4 * D * a / (gam[valid_gam] * ci * delta**2)) *
-                    np.exp(pot_d / k / T) + PSI[valid_gam]))
+                    np.exp(pot_d / kB / T) + PSI[valid_gam]))
 
     return b
 
+
 def ecd(d, T, nmax):
-    partition = np.sqrt(np.pi) / np.sqrt((KE * e**2) / (d * k * T))
+    """
+    Equilibrium charge distribution.
+    """
+    e, kB, KE, _ = _FUCHS_CONSTANTS
+    partition = np.sqrt(np.pi) / np.sqrt((KE * e**2) / (d * kB * T))
     n = np.arange(1, nmax+1)
-    f = np.exp(-KE * (e**2) * n**2 / (d * k * T)) / partition
-    return f
+    return np.exp(-KE * (e**2) * n**2 / (d * kB * T)) / partition
+
 
 def birth_death(b, nit_total, dist):
+    """
+    Fraction of charged particles according to the (Boisdron and Brock, 1970,
+    Eqn 18) birth-and-death model. The model can be used with combination
+    coefficients (b) determined by any models available in the literature
+    (cont., fm, and trans. regime).
+    """
     nit = np.arange(0, nit_total + 1e11, 1e11)
-    newm = len(b)
 
-    # This function calculates the fraction of charged particles according 
-    # (Boisdron and Brock, 1970, Eqn 18) birth-and-death model. The model 
-    # can be used with Combination Coefficients (b) determined by any models 
-    # available in the literature (cont., fm, and trans. regime). 
     def charge(y, t):
         dy = np.zeros_like(y)
         dy[0] = -b[0] * y[0]
@@ -632,1007 +651,531 @@ def birth_death(b, nit_total, dist):
         return dy
 
     Y = odeint(charge, dist, nit)
-    Z = np.column_stack((nit, Y))
-    
-    return Z
-
-
-def white(deq, nit):
-    # Convert diameter from nm to meters
-    deq = deq * 1e-9
-
-    T = 300  # Temperature in Kelvin
-    mg = 2 * 2.3258671e-26  # Molecular weight in kg
-
-    # Use CGS units as per the original work
-    e = 4.8e-10  # Electron charge in CGS units
-    kB = 1.3807e-16  # Boltzmann constant in CGS units
-    nit1 = nit / 1e6
-    mg1 = mg * 1e3
-    c1 = np.sqrt(3 * kB * T / mg1)
-
-    # Constants in White's equation
-    A = 1 / 2 * (kB * T) / (e**2) * 1e2  # CGS units correction
-    B = np.pi / 2 * c1 * e**2 * nit1 / (kB * T) * 1e2
-
-    # White's equation
-    qbar1 = deq * A * np.log(1 + deq * B)
-
-    # Optional: Power-law approximation using Taylor series expansion
-    qbar_pl = np.empty_like(deq)
-    deqs = 1e-7  # 100 nm
-    p = B * deqs / ((B * deqs + 1) * np.log(B * deqs + 1))
-    k = deqs * A * np.log(1 + deqs * B)
-    
-    # Power-law approximation
-    qbar_pl = k * (deq / (deqs / 1e2)) ** (1 + p)
-
-    return qbar1, qbar_pl, A, B
-
-
-def diff_product(x, nj, np):
-    """
-    Computes the product of differences between elements of x.
-    """
-    fl = np.arange(np + 1) != nj
-    return np.prod(x[fl] - x[nj])
-
-def product_term(x, np):
-    """
-    Computes the product of elements of x.
-    """
-    return np.prod(x[1:np])
-
-def collkernel2charge(collkernel, ntvec):
-    """
-    Computes mean charge and fq based on the collision kernel and time vector.
-    
-    Parameters:
-    - collkernel: array of collision kernels
-    - ntvec: array of time values
-    
-    Returns:
-    - meancharge0: mean charge for each time value
-    - fq: normalized collision kernel
-    """
-    npmax = len(collkernel) - 1
-    collkernelratio = collkernel / collkernel[0]
-
-    # Generate necessary dummy variables
-    dummy1 = np.ones((npmax, npmax + 1))
-    dummy2 = np.zeros(npmax)
-    
-    for np in range(1, npmax + 1):
-        for nj in range(np + 1):
-            dummy1[np - 1, nj] = diff_product(collkernelratio, nj, np)
-        dummy2[np - 1] = product_term(collkernelratio, np)
-    
-    # Initialize output arrays
-    meancharge0 = np.zeros(len(ntvec))
-    fq = np.zeros((npmax, len(ntvec)))
-    
-    for nn, nt in enumerate(ntvec):
-        meancharge = 0
-        fq[0, nn] = np.exp(-collkernel[0] * nt)
-        sscheck = fq[0, nn]
-        
-        for np in range(1, npmax + 1):
-            fq[np, nn] = np.sum(np.exp(-collkernel[:np + 1] * nt) / dummy1[np - 1, :np + 1])
-            fq[np, nn] *= dummy2[np - 1]
-            
-            if np.isnan(fq[np, nn]):
-                fq[np, nn] = 0
-            
-            sscheck += fq[np, nn]
-            meancharge += np * fq[np, nn]
-        
-        meancharge0[nn] = meancharge
-    
-    return meancharge0, fq
-
-
-def get_power_law(qbar0, d):
-    """
-    Get power law parameters for high charge counts.
-
-    Parameters:
-    - qbar0: Array of average charge values
-    - d: Array of particle diameters
-
-    Returns:
-    - nu: Exponent of the power law
-    - q0: Coefficient of the power law
-    - p: Parameters of the fitted power law
-    - X: A constant derived from the power law parameters
-    """
-    # Flag higher charge states. Do not fit when average charge is less than 4.
-    fl = qbar0 > 4
-
-    # Sensitivity matrix for least-squares
-    A = np.vstack([np.log(d[fl]), np.ones(np.sum(fl))]).T
-    b = np.log(qbar0[fl])  # Data to fit to
-
-    # Least-squares fit
-    p, _, _, _ = np.linalg.lstsq(A, b, rcond=None)  # p = (A' * A) \ (A' * b)
-
-    # Extract power law parameters
-    nu = p[0]
-    q0 = np.exp(p[1])
-
-    # Calculate X
-    X = (1 / q0) ** (1 / nu)
-
-    return nu, q0, p, X
+    return np.column_stack((nit, Y))
 
 
 #== PMA transfer functions ========================================#
-def pma(sp, m, d, z=None, prop=None, opt=None):
+def pma(sp, m, d=None, z=None, prop=None, opt=None):
     """
-    Bridging function used to evaluate Particle Mass Analyzer (PMA) transfer function.
+    Evaluate the particle mass analyzer (PMA) transfer function.
 
-    Parameters:
+    Parameters
     ----------
-    sp : array-like
-        Setpoint parameters.
+    sp : Setpoint
+        PMA setpoints.
     m : array-like
-        Particle masses.
-    d : array-like
-        Particle diameters.
+        Particle masses [fg].
+    d : array-like, optional
+        Particle mobility diameters [nm]. If not given, the mass-mobility
+        relation in prop is used.
     z : array-like, optional
         Charge states. Defaults to [1, 2, 3, 4].
-    prop : dict, optional
-        Properties of the PMA. If not provided, defaults are used from `prop_pma()`.
+    prop : PMAProp, optional
+        Properties of the PMA. Defaults to the properties stored in sp.
     opt : str, optional
-        Option for which solver to use. Defaults to '1C', which uses a Taylor series
-        solution about rc without diffusion.
+        Solver: '1C' (default, Taylor series solution about rc without diffusion),
+        '1C_diff', '1S', 'W1', or 'W1_diff'.
 
-    Returns:
+    Returns
     -------
-    Lambda_ii : numpy.ndarray
-        PMA transfer function for each setpoint, mass, and charge state.
-    prop : dict
-        Updated properties of the PMA.
+    Lambda : np.ndarray
+        Transfer function, shape (n_setpoints, n, n_z).
     """
-
-    # Parse inputs
     if opt is None:
-        opt = '1C'  # Default to '1C' (Taylor series solution without diffusion)
-    
+        opt = '1C'
+    if opt not in _PMA_METHODS:
+        raise ValueError(f"Unknown PMA solver '{opt}'. Options: {list(_PMA_METHODS)}.")
+    fun = _PMA_METHODS[opt]
+
     if prop is None:
-        prop = props.pma()  # Call the prop_pma function to get default properties
+        prop = sp.prop
 
     if z is None:
         z = np.arange(1, 5)  # Default charge states [1, 2, 3, 4]
+    z = np.atleast_1d(z).ravel()
 
-    m, _, z = shape_inputs(m, None, z)
-    d, _, _ = shape_inputs(d)
+    m = _row(m) * 1e-18  # fg to kg
+    d = None if d is None else _row(d) * 1e-9  # nm to m
 
-    # Dynamically import the appropriate solver function from a module
-    fun = eval('tfer_' + opt)
+    Lambda = np.zeros((sp.n, m.size, len(z)))
+    for ii, zi in enumerate(z):
+        Lambda[:, :, ii], _ = fun(sp, m, d, zi, prop)
 
-    # For first charge state
-    Lambda_i = np.zeros((len(sp), np.size(m), len(z)))
-
-    # Add additional charge states
-    for ii in range(len(z)):
-        Lambda_i[:, :, ii], _ = fun(unpack(sp), m * 1e-18, d * 1e-9, z[ii], prop)
-
-    return Lambda_i, prop
-
-
-def get_setpoint(prop, *args):
-    """
-    Generate setpoint parameter structure from available parameters.
-    
-    Parameters
-    ----------
-    prop : dict
-        Properties of the particle mass analyzer.
-    *args : tuple
-        Name-value pairs for setpoint. Two values are required; if one value is specified,
-        `Rm` is assumed to be 3. The pairs include:
-        - ('m_star', float): Setpoint mass in kg (e.g., 1e-18 for a 1 fg particle).
-        - ('Rm', float): Resolution.
-        - ('omega1', float): Angular speed of the inner electrode.
-        - ('V', float): Setpoint voltage.
-    
-    Returns
-    -------
-    tuple
-        sp : list of dict
-            List of dictionaries containing multiple setpoint parameters (V, alpha, etc.).
-        m_star : list of float
-            List of setpoint masses, assuming a singly charged particle, in kg.
-    """
-
-    if len(args) == 0:  # If empty input
-        sp = [{'m_star': [], 'V': [], 'Rm': [], 'omega': [], 'omega1': [], 'omega2': [], 'alpha': [], 'beta': [], 'm_max': []}]
-        m_star = []
-        return sp, m_star
-
-    if len(args) == 2:  # Default Rm = 3
-        args = list(args) + [('Rm', 3)]
-
-    n = max(len(args[1]), len(args[3]))  # Number of setpoints
-
-    if len(args[1]) != n:
-        args = list(args)
-        args[1] = np.full(n, args[1])
-    if len(args[3]) != n:
-        args = list(args)
-        args[3] = np.full(n, args[3])
-
-    # Default empty structure
-    sp = [{} for _ in range(n)]
-    m_star = []
-    for ii in range(n):  # Loop through setpoints
-        sp_i, m_star_i = get_setpoint0(prop, args[0], args[1][ii], args[2], args[3][ii])
-        sp[ii] = sp_i
-        m_star.append(m_star_i)
-
-    return sp, np.squeeze(m_star)
-
-def get_setpoint0(prop, *args):
-    """
-    Get parameters for a single setpoint.
-
-    Parameters
-    ----------
-    prop : dict
-        Properties of the particle mass analyzer.
-    *args : tuple
-        Name-value pairs for setpoint.
-    
-    Returns
-    -------
-    tuple
-        sp : dict
-            Dictionary containing setpoint parameters (V, alpha, etc.).
-        m_star : float
-            Setpoint mass in kg.
-    """
-    # Initialize sp dictionary
-    sp = {'m_star': [], 'V': [], 'Rm': [], 'omega': [], 'omega1': [], 
-            'omega2': [], 'alpha': [], 'beta': [], 'm_max': []}
-
-    # Parse inputs
-    for i in range(0, len(args), 2):
-        sp[args[i]] = np.array(args[i + 1])
-
-    e = 1.60218e-19  # Electron charge [C]
-
-    if not sp['m_star']:  # m_star is not specified
-        if sp['omega1'] == []:
-            sp['omega1'] = sp['omega'] / (((prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)) +
-                                         (prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1) / prop['rc'] ** 2))
-        sp['alpha'] = sp['omega1'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)
-        sp['beta'] = sp['omega1'] * prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)
-        sp['m_star'] = sp['V'] / (np.log(1 / prop['r_hat']) / e * (sp['alpha'] * prop['rc'] + sp['beta'] / prop['rc']) ** 2)
-        sp['omega'] = sp['alpha'] + sp['beta'] / (prop['rc'] ** 2)
-        sp['omega2'] = sp['alpha'] + sp['beta'] / (prop['r2'] ** 2)
-
-    elif sp['omega1']:  # m_star and omega1 are specified
-        sp['alpha'] = sp['omega1'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)
-        sp['beta'] = sp['omega1'] * prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)
-        sp['V'] = sp['m_star'] * np.log(1 / prop['r_hat']) / e * (sp['alpha'] * prop['rc'] + sp['beta'] / prop['rc']) ** 2
-        sp['omega2'] = sp['alpha'] + sp['beta'] / (prop['r2'] ** 2)
-        sp['omega'] = sp['alpha'] + sp['beta'] / (prop['rc'] ** 2)
-
-    elif sp['omega']:  # m_star and omega are specified
-        sp['omega1'] = sp['omega'] / (((prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)) +
-                                     (prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1) / prop['rc'] ** 2))
-        sp['alpha'] = sp['omega1'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)
-        sp['beta'] = sp['omega1'] * prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)
-        sp['V'] = sp['m_star'] * np.log(1 / prop['r_hat']) / e * (sp['alpha'] * prop['rc'] + sp['beta'] / prop['rc']) ** 2
-        sp['omega2'] = sp['alpha'] + sp['beta'] / (prop['r2'] ** 2)
-
-    elif sp['V']:  # m_star and V are specified
-        v_theta_rc = np.sqrt(sp['V'] * e / (sp['m_star'] * np.log(1 / prop['r_hat'])))
-        A = (prop['rc'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1) +
-             1 / prop['rc'] * (prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)))
-        sp['omega1'] = v_theta_rc / A
-        sp['alpha'] = sp['omega1'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)
-        sp['beta'] = sp['omega1'] * prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)
-        sp['omega2'] = sp['alpha'] + sp['beta'] / (prop['r2'] ** 2)
-        sp['omega'] = sp['alpha'] + sp['beta'] / (prop['rc'] ** 2)
-
-    elif sp['Rm']:  # m_star and Rm are specified
-        n_B = get_nb(sp['m_star'], prop)
-        B_star, _, _ = autils.mp2zp(sp['m_star'], prop, 1, prop['T'], prop['p'])
-        sp['m_max'] = sp['m_star'] * (1 / sp['Rm'] + 1)
-        sp['omega'] = np.sqrt(prop['Q'] / (sp['m_star'] * B_star * 2 * np.pi * prop['rc'] ** 2 * prop['L'] *
-                                          ((sp['m_max'] / sp['m_star']) ** (n_B + 1) - (sp['m_max'] / sp['m_star']) ** n_B)))
-        sp['omega1'] = sp['omega'] / (((prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)) +
-                                     (prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1) / prop['rc'] ** 2))
-        sp['alpha'] = sp['omega1'] * (prop['r_hat'] ** 2 - prop['omega_hat']) / (prop['r_hat'] ** 2 - 1)
-        sp['beta'] = sp['omega1'] * prop['r1'] ** 2 * (prop['omega_hat'] - 1) / (prop['r_hat'] ** 2 - 1)
-        sp['omega2'] = sp['alpha'] + sp['beta'] / (prop['r2'] ** 2)
-        sp['V'] = sp['m_star'] * np.log(1 / prop['r_hat']) / e * (sp['alpha'] * prop['rc'] + sp['beta'] / prop['rc']) ** 2
-
-    else:
-        raise ValueError('Invalid setpoint parameters specified.')
-    
-    """
-    if sp['Rm'] == []:  # If resolution is not specified
-        # Quick version.
-        Bmax = autils.mp2dm(sp['m_star'], prop)
-        sp['Rm'] = 2 * np.pi * prop['rc'] ** 2 * sp['omega'] ** 2 * Bmax * prop['L'] / prop['Q']
-        for ii in range(3):  # iterate to get closer
-            Bmax = autils.mp2dm(sp['m_star'] * (1 + 1/sp['Rm']), prop)
-            sp['Rm'] = 2 * np.pi * prop['rc'] ** 2 * sp['omega'] ** 2 * Bmax * prop['L'] / prop['Q']
-
-        # sp['Rm'], sp['m_max'] = get_resolution(sp['m_star'], sp['omega'], prop)
-    """
-
-    return sp, sp['m_star']
-
-def get_resolution(m_star, omega, prop):
-    """
-    Solver to evaluate the resolution from m_star and prop.
-    
-    Parameters
-    ----------
-    m_star : float
-        Setpoint mass in kg.
-    omega : float
-        Angular speed at gap center.
-    prop : dict
-        Properties of the particle mass analyzer.
-    
-    Returns
-    -------
-    tuple
-        Rm : float
-            Resolution.
-        m_max : float
-            Approximate upper end of non-diffusing transfer function.
-    """
-    n_B = get_nb(m_star, prop)
-    B_star = autils.mp2zp(m_star, 1, prop['T'], prop['p'], prop)
-    t0 = prop['Q'] / (m_star * B_star * (2 * np.pi * prop['L']) * omega ** 2 * prop['rc'] ** 2)
-
-    def func(Rm):
-        m_rat = 1 / Rm + 1
-        return (m_rat ** (n_B + 1) - m_rat ** n_B) - t0
-
-    result = minimize(lambda Rm: func(Rm) ** 2, 5)
-    Rm = result.x[0]
-    m_max = m_star * (1 / Rm + 1)
-    return Rm, m_max
-
-def get_nb(m_star, prop):
-    """
-    Function to evaluate n_B constant.
-    
-    Parameters
-    ----------
-    m_star : float
-        Setpoint mass in kg.
-    prop : dict
-        Properties of the particle mass analyzer.
-    
-    Returns
-    -------
-    float
-        n_B constant.
-    """
-    m_high = m_star * 1.001
-    m_low = m_star * 0.999
-    B_high, _, _ = autils.mp2zp(m_high, prop, 1, prop['T'], prop['p'])
-    B_low, _, _ = autils.mp2zp(m_low, prop, 1, prop['T'], prop['p'])
-    n_B = np.log10(B_high / B_low) / np.log10(m_high / m_low)
-    return n_B
+    return Lambda
 
 
 def parse_inputs(sp, m, d, z, prop):
     """
-    Parse inputs and calculate the relevant parameters including:
-    tau, C0, D, and optionally rs.
+    Calculate parameters used by the PMA transfer functions.
 
     Parameters:
-        sp (dict): Contains setpoint parameters (e.g., 'V', 'alpha', 'beta').
-        m (float or np.ndarray): Particle mass, can be a vector.
-        d (float or np.ndarray): Particle mobility diameter, optional.
-        z (int): Integer charge state (default is 1 if not specified).
-        prop (dict): Properties of the particle mass analyzer.
+        sp (Setpoint): PMA setpoints.
+        m (np.ndarray): Particle mass [kg], row vector.
+        d (np.ndarray): Particle mobility diameter [m], row vector, or None.
+        z (int): Integer charge state.
+        prop (PMAProp): Properties of the particle mass analyzer.
 
     Returns:
         tau (np.ndarray): Product of mechanical mobility and particle mass.
         C0 (np.ndarray): Electrostatic force summary parameter.
         D (np.ndarray): Diffusion coefficient.
-        rs (np.ndarray): Equilibrium radius (if requested).
+        rs (np.ndarray): Equilibrium radius.
     """
-
-    #-- Parse inputs ---------------------------------------------------------#
     if z is None:
         z = 1  # If integer charge is not specified, use z = 1
-
-    #-- Constants ------------------------------------------------------------#
-    e = 1.60218e-19  # Electron charge [C]
+    e = 1.60218e-19  # elementary charge [C]
     q = z * e  # Particle charge
 
     #-- Evaluate mechanical mobility -----------------------------------------#
     if d is None:
         # If mobility diameter is not specified, use mass-mobility relation
         print('Invoking mass-mobility relation to determine Zp.')
-        B, _, _ = autils.mp2zp(m, z, prop['T'], prop['p'], prop)
+        B, _, _ = autils.mp2zp(m, prop, z, prop['T'], prop['p'])
     else:
-        # If mobility diameter is specified
         B, _ = autils.dm2zp(d, z, prop['T'], prop['p'])
 
     #-- Evaluate output parameters -------------------------------------------#
     tau = B * m
-    D = prop['D'][0](B)  # Diffusion as a function of mechanical mobility
+    D = prop['D'](B)  # Diffusion as a function of mechanical mobility
 
     # Calculate recurring C0 parameter
-    C0 = np.array(sp['V']) * q / np.log(1 / prop['r_hat'])
+    C0 = sp['V'] * q / np.log(1 / prop['r_hat'])
 
-    #-- Optionally calculate equilibrium radius ------------------------------#
-    rs = None
-    if 'alpha' in sp and 'beta' in sp:
-        # Evaluate positive and negative roots for rs
-        alpha = np.array(sp['alpha'])
-        beta = np.array(sp['beta'])
+    #-- Calculate equilibrium radius -----------------------------------------#
+    alpha, beta = sp['alpha'], sp['beta']
+    C0_over_m = C0 / m
+    with np.errstate(invalid='ignore'):  # sqrt() occasionally negative values
+        r_m = (np.sqrt(C0_over_m) - np.sqrt(C0_over_m - 4 * alpha * beta)) / (2 * alpha)
+        r_p = (np.sqrt(C0_over_m) + np.sqrt(C0_over_m - 4 * alpha * beta)) / (2 * alpha)
 
-        C0_over_m = C0 / m
-        with np.errstate(invalid='ignore'):  # sqrt() occasionally negative values
-            r_m = (np.sqrt(C0_over_m) - np.sqrt(C0_over_m - 4 * alpha * beta)) / (2 * alpha)
-            r_p = (np.sqrt(C0_over_m) + np.sqrt(C0_over_m - 4 * alpha * beta)) / (2 * alpha)
+    # Determine which root is closer to the centerline radius
+    bo = np.abs(r_m - prop['rc']) > np.abs(r_p - prop['rc'])
+    bo[r_m == 0] = True  # Avoid zero values for APM case
+    rs = np.where(bo, r_p, r_m)
 
-        # Determine which root is closer to the centerline radius
-        bo = np.abs(r_m - prop['rc']) > np.abs(r_p - prop['rc'])
-        bo[r_m == 0] = True  # Avoid zero values for APM case
-
-        # Assign the appropriate root to rs
-        rs = np.where(bo, r_p, r_m)
-
-        # Zero out cases where no equilibrium radius exists (removing complex numbers)
-        rs[C0_over_m < 4 * alpha * beta] = 0
+    # Zero out cases where no equilibrium radius exists (removing complex numbers)
+    rs[C0_over_m < 4 * alpha * beta] = 0
 
     return tau, C0, D, rs
 
 
-def tfer_1S(sp, m, d, z, prop={}):
+def _pma_nodiff(G0, prop):
     """
-    Evaluates the transfer function for a PMA in Case 1S.
-    
-    Parameters:
-    m_star (float): Setpoint particle mass.
-    m (float): Particle mass.
-    d (float): Particle mobility diameter.
-    z (int): Integer charge state.
-    prop (dict): Dictionary of device properties (e.g., classifier length).
-    **kwargs: Optional name-value pairs for setpoint, with the following keys:
-        - 'Rm' (float): Resolution (default is 3).
-        - 'omega1' (float): Angular speed of the inner electrode.
-        - 'V' (float): Setpoint voltage.
-    
-    Returns:
-    float: Lambda, the transfer function.
-    callable: G0, function mapping final to initial radial position.
+    Transfer function from the map G0 (final -> initial radial position), without diffusion.
     """
-    tau, _, _, rs = parse_inputs(sp, m, d, z, prop)
-    # parse inputs for common parameters
-
-    # -- Estimate device parameter --------------------------------------------#
-    lam = 2 * tau * (sp['alpha'] ** 2 - sp['beta'] ** 2 / (rs ** 4)) * prop['L'] / prop['v_bar']
-    
-    # -- Evaluate G0 and transfer function ------------------------------------#
-    G0 = lambda r: rs + (r - rs) * np.exp(-lam)  # define as a lambda function
-
-    ra = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r1'])))
-    rb = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r2'])))
-
-    Lambda = (1 / (2 * prop['del'])) * (rb - ra)
-
-    return Lambda, G0
+    ra = np.clip(G0(prop['r1']), prop['r1'], prop['r2'])
+    rb = np.clip(G0(prop['r2']), prop['r1'], prop['r2'])
+    return (rb - ra) / (2 * prop['half_gap'])
 
 
-def tfer_1C(sp, m, d, z, prop={}):
+def _pma_diff(G0, sig, prop):
     """
-    Evaluates the transfer function for a PMA in Case 1C.
-    
-    Parameters:
-    sp (dict): Dictionary defining various setpoint parameters 
-               (e.g., m_star, V). Use 'get_setpoint' to generate this structure.
-    m (float): Particle mass.
-    d (float): Particle mobility diameter.
-    z (int): Integer charge state.
-    prop (dict): Dictionary of device properties (e.g., classifier length).
-    
-    Returns:
-    float: Lambda, the transfer function.
-    callable: G0, function mapping final to initial radial position.
+    Transfer function from the map G0 (final -> initial radial position),
+    with diffusive spreading parameter sig.
     """
-    tau, C0, _, _ = parse_inputs(sp, m, d, z, prop)
-    # parse inputs for common parameters
-
-    # -- Taylor series expansion constants ------------------------------------#
-    C3 = tau * (sp['alpha'] ** 2 * prop['rc'] + 2 * sp['alpha'] * sp['beta'] / prop['rc'] + \
-                sp['beta'] ** 2 / (prop['rc'] ** 3) - C0 / (m * prop['rc']))
-    C4 = tau * (sp['alpha'] ** 2 - 2 * sp['alpha'] * sp['beta'] / (prop['rc'] ** 2) - \
-                3 * sp['beta'] ** 2 / (prop['rc'] ** 4) + C0 / (m * (prop['rc'] ** 2)))
-
-    # -- Evaluate G0 and transfer function ------------------------------------#
-    def G0(r):
-        with np.errstate(over='ignore'):  # exp() occasionally overflows
-            return prop['rc'] + (r - prop['rc'] + C3 / C4) * \
-                np.exp(-C4 * prop['L'] / prop['v_bar']) - C3 / C4
-
-    ra = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r1'])))
-    rb = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r2'])))
-
-    Lambda = (1 / (2 * prop['del'])) * (rb - ra)
-
-    return Lambda, G0
-
-
-def tfer_1C_diff(sp, m, d, z, prop={}):
-    """
-    Evaluates the transfer function for a PMA in Case 1c (with diffusion).
-    
-    Parameters:
-    sp (dict): Dictionary defining various setpoint parameters 
-               (e.g., m_star, V). Use 'get_setpoint' to generate this structure.
-    m (float): Particle mass.
-    d (float): Particle mobility diameter.
-    z (int): Integer charge state.
-    prop (dict): Dictionary of device properties (e.g., classifier length).
-    
-    Returns:
-    float: Lambda, the transfer function.
-    callable: G0, function mapping final to initial radial position.
-    """
-    _, _, D, _ = parse_inputs(sp, m, d, z, prop)  # get diffusion coeff.
-    sig = np.sqrt(2 * prop['L'] * D / prop['v_bar'])  # diffusive spreading parameter
-
-    # -- Evaluate relevant functions ------------------------------------------#
-    _, G0 = tfer_1C(sp, m, d, z, prop)
-    # get G0 function for this case
-
-    rho_fun = lambda G, r: (G - r) / (np.sqrt(2) * sig)  # recurring quantity
-    def kap_fun(G, r):
+    def kap(G, r):
+        rho = (G - r) / (np.sqrt(2) * sig)
         with np.errstate(over='ignore'):  # divide occasionally overflows
-            return (G - r) * erf(rho_fun(G, r)) + \
-                    sig * np.sqrt(2 / np.pi) * np.exp(-rho_fun(G, r) ** 2)  # define function for kappa
+            return (G - r) * erf(rho) + sig * np.sqrt(2 / np.pi) * np.exp(-rho ** 2)
 
-    # -- Evaluate the transfer function and its terms -------------------------#
-    K22 = kap_fun(G0(prop['r2']), prop['r2'])
-    K21 = kap_fun(G0(prop['r2']), prop['r1'])
-    K12 = kap_fun(G0(prop['r1']), prop['r2'])
-    K11 = kap_fun(G0(prop['r1']), prop['r1'])
-    Lambda = -1 / (4 * prop['del']) * (K22 - K12 - K21 + K11)
+    G1, G2 = G0(prop['r1']), G0(prop['r2'])
+    K22 = kap(G2, prop['r2'])
+    K21 = kap(G2, prop['r1'])
+    K12 = kap(G1, prop['r2'])
+    K11 = kap(G1, prop['r1'])
+    Lambda = -1 / (4 * prop['half_gap']) * (K22 - K12 - K21 + K11)
 
-    # f_small = K22 > 1e2 # flag large values out of error fun. eval.
     Lambda[K22 > 1e2] = 0  # remove cases with large values out of error fun. eval.
     Lambda[np.absolute(Lambda) < 1e-10] = 0  # remove cases with roundoff error
 
-    return Lambda, G0
+    return Lambda
+
+
+def _pma_sig(sp, m, d, z, prop):
+    """
+    Diffusive spreading parameter.
+    """
+    _, _, D, _ = parse_inputs(sp, m, d, z, prop)
+    return np.sqrt(2 * prop['L'] * D / prop['v_bar'])
+
+
+def tfer_1S(sp, m, d, z, prop):
+    """
+    PMA transfer function, Case 1S. Returns Lambda and G0 (map from final to initial radial position).
+    Inputs as for parse_inputs().
+    """
+    tau, _, _, rs = parse_inputs(sp, m, d, z, prop)
+    lam = 2 * tau * (sp['alpha'] ** 2 - sp['beta'] ** 2 / (rs ** 4)) * prop['L'] / prop['v_bar']
+    G0 = lambda r: rs + (r - rs) * np.exp(-lam)
+    return _pma_nodiff(G0, prop), G0
+
+
+def tfer_1C(sp, m, d, z, prop):
+    """
+    PMA transfer function, Case 1C. Returns Lambda and G0 (map from final to initial radial position).
+    Inputs as for parse_inputs().
+    """
+    tau, C0, _, _ = parse_inputs(sp, m, d, z, prop)
+    rc = prop['rc']
+    alpha, beta = sp['alpha'], sp['beta']
+
+    # Taylor series expansion constants
+    C3 = tau * (alpha ** 2 * rc + 2 * alpha * beta / rc + beta ** 2 / (rc ** 3) - C0 / (m * rc))
+    C4 = tau * (alpha ** 2 - 2 * alpha * beta / (rc ** 2) - 3 * beta ** 2 / (rc ** 4) + C0 / (m * (rc ** 2)))
+
+    def G0(r):
+        with np.errstate(over='ignore'):  # exp() occasionally overflows
+            return rc + (r - rc + C3 / C4) * np.exp(-C4 * prop['L'] / prop['v_bar']) - C3 / C4
+
+    return _pma_nodiff(G0, prop), G0
+
+
+def tfer_1C_diff(sp, m, d, z, prop):
+    """
+    PMA transfer function, Case 1C, with diffusion.
+    """
+    _, G0 = tfer_1C(sp, m, d, z, prop)
+    return _pma_diff(G0, _pma_sig(sp, m, d, z, prop), prop), G0
 
 
 def tfer_W1(sp, m, d, z, prop):
     """
-    Evaluates the transfer function for a PMA in Case W1.
-    
-    Parameters:
-    sp (dict): Dictionary defining various setpoint parameters 
-               (e.g., m_star, V). Use 'get_setpoint' to generate this structure.
-    m (float): Particle mass.
-    d (float): Particle mobility diameter.
-    z (int): Integer charge state.
-    prop (dict): Dictionary of device properties (e.g., classifier length).
-    
-    Returns:
-    float: Lambda, the transfer function.
-    callable: G0, function mapping final to initial radial position.
+    PMA transfer function, Case W1. Returns Lambda and G0 (map from final to initial radial position).
+    Inputs as for parse_inputs().
     """
     tau, C0, _, rs = parse_inputs(sp, m, d, z, prop)
-    # parse inputs for common parameters
-
-    # -- Estimate device parameter --------------------------------------------#
     lam = 2 * tau * (sp['alpha'] ** 2 - sp['beta'] ** 2 / (rs ** 4)) * prop['L'] / prop['v_bar']
-
-    # -- Evaluate G0 and transfer function ------------------------------------#
-    G0 = lambda r: 1 / (sp['omega1'] * np.sqrt(m)) * \
-                   np.sqrt((m * sp['omega1'] ** 2 * r ** 2 - C0) * np.exp(-lam) + C0)
-
-    ra = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r1'])))
-    rb = np.minimum(prop['r2'], np.maximum(prop['r1'], G0(prop['r2'])))
-
-    Lambda = (1 / (2 * prop['del'])) * (rb - ra)
-
-    return Lambda, G0
+    omega1 = sp['omega1']
+    G0 = lambda r: 1 / (omega1 * np.sqrt(m)) * \
+                   np.sqrt((m * omega1 ** 2 * r ** 2 - C0) * np.exp(-lam) + C0)
+    return _pma_nodiff(G0, prop), G0
 
 
 def tfer_W1_diff(sp, m, d, z, prop):
     """
-    Evaluates the transfer function for a PMA in Case E (with diffusion).
-    
-    Parameters:
-    sp (dict): Setpoint parameters (e.g., 'm_star', 'V').
-    m (float): Particle mass.
-    d (float): Particle mobility diameter.
-    z (int): Integer charge state.
-    prop (dict): Device properties (e.g., 'classifier_length').
-
-    Returns:
-    Lambda (float): Transfer function value.
-    G0 (function): Function mapping final to initial radial position.
+    PMA transfer function, Case W1, with diffusion.
     """
-    _, _, D, _ = parse_inputs(sp, m, d, z, prop)  # get diffusion coeff.
-    sig = np.sqrt(2 * prop['L'] * D / prop['v_bar'])  # diffusive spreading parameter
-
-    # -- Evaluate relevant functions ------------------------------------------#
     _, G0 = tfer_W1(sp, m, d, z, prop)
-    # get G0 function for this case
-
-    rho_fun = lambda G, r: (G - r) / (np.sqrt(2) * sig)  # recurring quantity
-    kap_fun = lambda G, r: \
-        (G - r) * erf(rho_fun(G, r)) + \
-        sig * np.sqrt(2 / np.pi) * np.exp(-rho_fun(G, r) ** 2)  # define function for kappa
-
-    # -- Evaluate the transfer function and its terms -------------------------#
-    K22 = kap_fun(G0(prop['r2']), prop['r2'])
-    K21 = kap_fun(G0(prop['r2']), prop['r1'])
-    K12 = kap_fun(G0(prop['r1']), prop['r2'])
-    K11 = kap_fun(G0(prop['r1']), prop['r1'])
-    Lambda = -1 / (4 * prop['del']) * (K22 - K12 - K21 + K11)
-
-    # f_small = K22 > 1e2 # flag large values out of error fun. eval.
-    Lambda[K22 > 1e2] = 0  # remove cases with large values out of error fun. eval.
-    Lambda[np.absolute(Lambda) < 1e-10] = 0  # remove cases with roundoff error
-
-    return Lambda, G0
+    return _pma_diff(G0, _pma_sig(sp, m, d, z, prop), prop), G0
 
 
-#== Other transfer functions ======================================#
+_PMA_METHODS = {
+    '1S': tfer_1S,
+    '1C': tfer_1C,
+    '1C_diff': tfer_1C_diff,
+    'W1': tfer_W1,
+    'W1_diff': tfer_W1_diff,
+}
+
+
+#== AAC transfer function =========================================#
 def calc_d_star(tau_star, mu):
-    # A function to compute d_star when not directly supplied.
-    d_star = np.zeros(len(tau_star))
-    for ii in range(len(tau_star)):
-        # Minimize to find d_star
-        d_star[ii] = fmin(lambda d: np.abs(autils.cc(d) * 1e3 * d ** 2 / (18 * mu) - tau_star[ii]), 100e-9)[0]
-    return d_star
+    """
+    Compute the aerodynamic diameter [m] from the relaxation time tau_star [s].
+    """
+    tau_star = np.atleast_1d(tau_star)
 
-def aac(da_star, da, prop, opts=None, dm=None, sp=None):
-    if opts is None:
-        opts = {}
+    def fun(log_d, t):
+        d = np.exp(log_d)
+        return np.log(autils.cc(d) * 1e3 * d ** 2 / (18 * mu)) - np.log(t)
 
-    opts.setdefault('input', 'd_star')  # Default input to 'd_star'
-    opts.setdefault('scan', 0)  # Default to steady state, no scanning
-    opts.setdefault('model', 'ps')  # Default model to particle-streamline
-    opts.setdefault('ideal', False)
-    opts.setdefault('diffusion', True)
+    d_star = [np.exp(brentq(fun, np.log(1e-10), np.log(1e-2), args=(t,))) for t in tau_star.ravel()]
+    return np.reshape(d_star, tau_star.shape)
+
+
+def _da2dm(da, prop):
+    """
+    Mobility diameter [m] from aerodynamic diameter [m] using the mass-mobility
+    relation in prop. Inverts autils.dm2da by interpolation, which is more
+    robust than autils.da2dm over a wide size range.
+    """
+    dm_grid = np.logspace(-9, -3, 3000)  # 1 nm to 1 mm
+    da_grid = autils.dm2da(dm_grid, prop)
+    return np.exp(np.interp(np.log(da), np.log(da_grid), np.log(dm_grid)))
+
+
+def _aac_scan_consts(prop, Qsh):
+    """
+    Constants for scanning AAC (limited-trajectory model; Johnson et al.).
+    prop['omega_s'] is the initial angular speed, prop['omega_e'] the final
+    angular speed, and prop['tsc'] the scan time.
+    """
+    rr = prop['r1'] / prop['r2']
+    tau_sc = prop['tsc'] / (2 * np.log(prop['omega_e'] / prop['omega_s']))
+    tf = (np.pi * prop['L'] * (prop['r2']**2 - prop['r1']**2)) / (prop['Qa'] + Qsh)  # Johnson et al., Eq. 13
+    c_sc = prop['omega_s']**2 * tau_sc * (1 - np.exp(-tf / tau_sc))
+    gam = (prop['Qa'] + Qsh - prop['Qs'] * (1 - rr ** 2)) / (prop['Qa'] + Qsh - Qsh * (1 - rr ** 2))
+    c_tau_star = 1 / (2 * c_sc) * (np.log(1. / rr) + 1/2 * np.log(gam))
+    return tau_sc, c_sc, c_tau_star
+
+
+def aac(sp, da, prop=None, opts=None, dm=None):
+    """
+    Evaluate the aerodynamic aerosol classifier (AAC) transfer function.
+
+    Parameters
+    ----------
+    sp : Setpoint or array-like
+        AAC setpoints, as a Setpoint (type='aac') or as an array of:
+        - da_star [nm], if opts['input'] == 'd_star' (default),
+        - omega [rad/s], if opts['input'] == 'omega', or
+        - classifier exit time [s], if opts['input'] == 'time' (scanning only).
+        Array inputs use the flows in prop.
+    da : array-like
+        Particle aerodynamic diameters [nm].
+    prop : AACProp, optional
+        AAC properties. Defaults to the properties stored in sp.
+    opts : dict, optional
+        - 'model': 'ps' / 'particle-streamline' (default) or 'lt' / 'limited-trajectory'.
+        - 'scan': whether the classifier is scanning (default: False; 'lt' only).
+        - 'diffusion': whether to include diffusion losses (default: True; 'ps' only).
+        - 'ideal': if True, ignore transmission efficiency and transfer function
+          broadening (default: False; 'ps' only).
+        - 'input': setpoint type for array inputs (see sp).
+    dm : array-like, optional
+        Particle mobility diameters [nm], used for diffusion. If not given,
+        uses the mass-mobility relation in prop if available (else, dm = da).
+
+    Returns
+    -------
+    Lambda : np.ndarray
+        Transfer function, shape (n_setpoints, n).
+    """
+    opts = {'input': 'd_star', 'scan': False, 'model': 'ps', 'ideal': False,
+            'diffusion': True, **(opts or {})}
+
+    if prop is None:
+        if not isinstance(sp, Setpoint):
+            raise ValueError('AAC properties (prop) are required for array setpoint inputs.')
+        prop = sp.prop
+
+    #-- Interpret setpoint ---------------------------------------------------#
+    if not isinstance(sp, Setpoint):
+        flows = {'Qsh': prop['Qsh'], 'Qexh': prop['Qexh']}
+        if opts['input'] == 'omega':
+            sp = Setpoint(prop, type='aac', omega=sp, **flows)
+        elif opts['input'] == 'time':
+            if not opts['scan']:
+                raise ValueError("opts['input'] = 'time' requires a scanning classifier.")
+            tau_sc, _, c_tau_star = _aac_scan_consts(prop, prop['Qsh'])
+            sp = Setpoint(prop, type='aac', tau_star=c_tau_star * np.exp(-np.asarray(sp) / tau_sc), **flows)
+        else:
+            sp = Setpoint(prop, type='aac', da_star=np.asarray(sp) * 1e-9, **flows)
+
+    tau_star, omega, Qsh, Qexh = sp['tau_star'], sp['omega'], sp['Qsh'], sp['Qexh']
 
     mu = autils.mu(prop['T'], prop['p'])  # Gas viscosity [Pa*s]
-    # mu = 1.82e-5  # Gas viscosity [Pa*s] (TO DO: update to autils function)
+    rr = prop['r1'] / prop['r2']  # Ratio of radii
+    bet = (prop['Qs'] + prop['Qa']) / (Qsh + Qexh)
+    dlt = prop['del']
 
-    # Then interpret first input as Setpoint object.
-    if not isinstance(da_star, np.ndarray):
-        sp = da_star
-
-    if not sp is None:
-        da = np.array(da) * 1e-9
-        da_star = sp.da_star.T
-        omega = sp.omega.T
-        tau_star = sp.tau_star.T
-        Qsh = sp.Qsh.T
-        Qexh = sp.Qexh.T
-
-        da, da_star, _ = shape_inputs(da, da_star)
-        _, omega, _ = shape_inputs(da, omega)
-        _, tau_star, _ = shape_inputs(da, tau_star)
-        _, Qsh, _ = shape_inputs(da, Qsh)
-        _, Qexh, _ = shape_inputs(da, Qexh)
-
-        # Constants
-        rc = prop['r1'] / prop['r2']  # Ratio of radii
-        tf = np.pi * prop['L'] * (prop['r2'] ** 2 - prop['r1'] ** 2) / (prop['Qa'] + Qsh)
-        gam = (prop['Qa'] + Qsh - prop['Qs'] * (1 - rc ** 2)) / (prop['Qa'] + Qsh - Qsh * (1 - rc ** 2))
-
-    else:
-        da, da_star, _ = shape_inputs(da, da_star)
-
-        # Convert from nm to m for calculations
-        da = np.array(da) * 1e-9
-        Qsh = prop['Qsh']
-        Qexh = prop['Qexh']
-
-        # Compute other classifier properties
-        prop['del'] = (prop['Qs'] - prop['Qa']) / (prop['Qs'] + prop['Qa'])
-        prop['bet'] = (prop['Qs'] + prop['Qa']) / (Qsh + Qexh)
-
-        if np.all(prop['del'] == prop['del'][0]):
-            prop['del'] = prop['del'][0]
-        if np.all(prop['bet'] == prop['bet'][0]):
-            prop['bet'] = prop['bet'][0]
-
-        # Compute resolution
-        prop['Rt'] = 1 / prop['bet']
-
-        # Constants
-        rc = prop['r1'] / prop['r2']  # Ratio of radii
-        tf = np.pi * prop['L'] * (prop['r2'] ** 2 - prop['r1'] ** 2) / (prop['Qa'] + Qsh)
-        gam = (prop['Qa'] + Qsh - prop['Qs'] * (1 - rc ** 2)) / (prop['Qa'] + Qsh - Qsh * (1 - rc ** 2))
-
-        # Interpret setpoint
-        if opts['input'] == 'd_star':  # d_star given, so compute omega
-            da_star = da_star * 1e-9  # Convert input from nm to m
-            tau_star = autils.cc(da_star) * 1e3 * da_star ** 2 / (18 * mu)
-            omega = np.sqrt((Qsh + Qexh) / (np.pi * (prop['r2'] + prop['r1']) ** 2 * prop['L'] * tau_star))
-
-        elif opts['input'] == 'omega':  # omega given, so compute d_star
-            omega = da_star
-            tau_star = (Qsh + Qexh) / (np.pi * (prop['r2'] + prop['r1']) ** 2 * prop['L'] * omega ** 2)
-            da_star = calc_d_star(tau_star, mu)
-    
     # Relaxation time for da input
+    da = _row(da) * 1e-9  # nm to m
     tau = autils.cc(da) * 1e3 * da ** 2 / (18 * mu)
 
-    #-- Constants for scanning -----------------------------------------------%
-    #   prop.omega_s is initial angular speed
-    #   prop.omega_e is final angular speed
-    #   prop.tsc is scan time
-    if opts['scan']:
-        tau_sc = prop['tsc'] / (2 * np.log(prop['omega_e'] / prop['omega_s']))
-        tf = (np.pi * prop['L'] * (prop['r2']**2 - prop['r1']**2)) / (prop['Qa'] + Qsh)  # Johnson et al., Eq. 13
-
-        c_sc = prop['omega_s']**2 * tau_sc * (1 - np.exp(-tf / tau_sc))
-
+    #-- Limited trajectory approach -------------------------------------------#
     if opts['model'] in ['lt', 'limited-trajectory']:
-        if not opts.get('scan', False):  # steady state
+        if not opts['scan']:  # steady state
+            tf = np.pi * prop['L'] * (prop['r2'] ** 2 - prop['r1'] ** 2) / (prop['Qa'] + Qsh)
             K = omega**2 * tf
         else:  # scanning
-            c_tau_star = 1 / (2 * c_sc) * (np.log(1. / rc) + 1/2 * np.log(gam))
-            
-            if opts['input'] == 'time':  # OPTION 1: time to d_star
-                tm = prop['d_star']  # classifier exit time
-                tau_star = c_tau_star * np.exp(-tm / prop['tau_sc'])
-                calc_d_star(tau_star, prop['mu'])
-            else:  # OPTION 2: d_star to time
-                tm = -tau_sc * np.log(tau_star / c_tau_star)
-
+            tau_sc, c_sc, c_tau_star = _aac_scan_consts(prop, Qsh)
+            tm = -tau_sc * np.log(tau_star / c_tau_star)  # classifier exit time
             K = c_sc * np.exp(tm / tau_sc)
 
-        # Transfer function calculation
-        f1 = (prop['Qa'] + Qsh * rc**2 - 
-              np.exp(-2 * tau * K) * (prop['Qa'] + Qsh - prop['Qs'] * (1 - rc**2))) / \
-             (prop['Qa'] * (1 - rc**2))
-
-        f2 = (prop['Qa'] + Qsh) / prop['Qa'] * \
-             (np.exp(-2 * tau * K) - rc**2) / (1 - rc**2)
-
+        f1 = (prop['Qa'] + Qsh * rr**2 -
+              np.exp(-2 * tau * K) * (prop['Qa'] + Qsh - prop['Qs'] * (1 - rr**2))) / \
+             (prop['Qa'] * (1 - rr**2))
+        f2 = (prop['Qa'] + Qsh) / prop['Qa'] * (np.exp(-2 * tau * K) - rr**2) / (1 - rr**2)
         f3 = prop['Qs'] / prop['Qa'] * np.ones_like(f1)
 
-        Lambda = np.maximum(0, np.minimum(np.minimum(f1, f2), np.minimum(f3, 1)))
+        return np.maximum(0, np.minimum(np.minimum(f1, f2), np.minimum(f3, 1)))
 
-    # Particle streamline approach
+    #-- Particle streamline approach ------------------------------------------#
     elif opts['model'] in ['ps', 'particle-streamline']:
         # Transmission constants (Johnson, 2018)
-        prop['lambda_e'] = 0.8  # classifier entrance/exit transmission efficiency 
-        prop['L_eff'] = 46  # length of a circular tube with the same diffusion deposition as the classifier 
-        
+        lambda_e = 0.8  # classifier entrance/exit transmission efficiency
+        L_eff = 46  # length of a circular tube with the same diffusion deposition as the classifier
+
         # Diffusion properties
-        if opts.get('diffusion', True):
-            if np.any(dm):
-                pass
-            elif 'm0' not in prop:
-                print('Warning: Mass-mobility information not given for AAC transfer function. Assuming dm = da for diffusion.')
-                dm = da  # assume dm = da
+        if opts['diffusion']:
+            if dm is not None:
+                dm = _row(dm) * 1e-9  # nm to m
+            elif 'm0' in prop:
+                dm = _da2dm(da, prop)
             else:
-                dm = autils.dm2da(da, prop)
+                warnings.warn('Mass-mobility information not given for AAC transfer function. '
+                              'Assuming dm = da for diffusion.')
+                dm = da
             B, _ = autils.dm2zp(dm, 0, prop['T'], prop['p'])  # compute mobility
-            
-            kB = 1.3806488e-23  # Boltzmann's constant
+            kB = 1.3806488e-23  # Boltzmann constant [J/K]
             D = kB * prop['T'] * B  # diffusion coefficient
         else:  # neglect diffusion
-            D = 0
+            D = np.zeros_like(da)
 
         # Transfer width using empirical correlation
-        if not opts.get('ideal', False):
-            # Incorporate deposition parameter
-            del_dep = (prop['L_eff'] * D) / prop['Qa']
-            fl = del_dep >= 0.007
-
-            lambda_d = np.zeros_like(del_dep)
-            lambda_d[fl] = (0.891 * np.exp(-11.5 * del_dep[fl]) + 
-                            0.0975 * np.exp(-70.1 * del_dep[fl]) + 
-                            0.0325 * np.exp(-179 * del_dep[fl]))
-            lambda_d[~fl] = (1 - 5.50 * (del_dep[~fl]**(2/3)) + 
-                             3.77 * del_dep[~fl] + 0.814 * (del_dep[~fl]**(4/3)))
-
-            lambda_tf = prop['lambda_e'] * lambda_d  # total transmission efficiency
+        if not opts['ideal']:
+            del_dep = (L_eff * D) / prop['Qa']  # deposition parameter
+            lambda_d = np.where(
+                del_dep >= 0.007,
+                0.891 * np.exp(-11.5 * del_dep) + 0.0975 * np.exp(-70.1 * del_dep) +
+                0.0325 * np.exp(-179 * del_dep),
+                1 - 5.50 * del_dep**(2/3) + 3.77 * del_dep + 0.814 * del_dep**(4/3))
+            lambda_tf = lambda_e * lambda_d  # total transmission efficiency
 
             a, b, c = -1.73, -0.0316, 1.999
             mu_tf = a * (da * 1e9)**b + c
         else:
             lambda_tf = 1
             mu_tf = 1
-        
-        # User-defined transfer function variables for transmission efficiency
-        A0 = (lambda_tf * (mu_tf**2)) / (2 * prop['bet'])
-        B0 = prop['bet'] / mu_tf
+
+        A0 = (lambda_tf * (mu_tf**2)) / (2 * bet)
+        B0 = bet / mu_tf
 
         tau_norm = tau / tau_star
-        
-        Lambda = A0 * (np.abs(tau_norm - (1 + B0)) + 
-                       np.abs(tau_norm - (1 - B0)) - 
-                       np.abs(tau_norm - (1 + B0 * prop['del'])) - 
-                       np.abs(tau_norm - (1 - B0 * prop['del'])))
-    
-    return Lambda, da_star, prop
+
+        return A0 * (np.abs(tau_norm - (1 + B0)) +
+                     np.abs(tau_norm - (1 - B0)) -
+                     np.abs(tau_norm - (1 + B0 * dlt)) -
+                     np.abs(tau_norm - (1 - B0 * dlt)))
+
+    raise ValueError(f"Unknown AAC model: '{opts['model']}'.")
+
+
+#== Other transfer functions ======================================#
+def _centers2edges(s):
+    """
+    Bin edges from (uniformly-spaced) bin centers.
+    """
+    ds = np.diff(s)
+    return np.concatenate([[s[0] - ds[0] / 2], (s[1:] + s[:-1]) / 2, [s[-1] + ds[-1] / 2]])
 
 
 def bin(s_star, s, mode='log'):
     """
-    Evaluate equivalent kernel/transfer functions for uniformly binned data.
-    
-    Inputs:
-    s_star  : numpy array
-        Vector of data bin centers.
-    s       : numpy array
-        Vector of reconstruction bin centers.
-    
-    Outputs:
-    A : scipy sparse matrix
-        Kernel matrix.
+    Evaluate equivalent kernel/transfer functions for binned data.
+
+    Parameters
+    ----------
+    s_star : array-like
+        Data bin centers.
+    s : array-like
+        Reconstruction bin centers.
+    mode : str, optional
+        'log' (default) for bins that are uniform in log space, or 'linear'.
+
+    Returns
+    -------
+    A : np.ndarray
+        Kernel, shape (n_star, n).
     """
-    s, s_star, _ = shape_inputs(s_star, s)
+    s_star = np.ravel(s_star).astype(float)
+    s = np.ravel(s).astype(float)
 
-    # Number of bins and evaluation points
-    N_b = np.size(s_star)
-    N_x = np.size(s)
-
-    # Convert to log space if that mode.
     if mode == 'log':
         s_star = np.log(s_star)
         s = np.log(s)
 
-    # Bin widths
-    db = s_star[1:,:] - s_star[:-1,:]  # bin width for s_star
-    dx = s[:,1:] - s[:,:-1]
+    e_star = _centers2edges(s_star)
+    e_s = _centers2edges(s)
 
-    # Nodes for s_star and s
-    nodes_b = np.concatenate([s_star[0,:] - db[0,:] / 2,
-                              np.squeeze(s_star[1:,:] + s_star[:-1,:]) / 2,
-                              s_star[-1,:] + db[-1,:] / 2])[np.newaxis]
+    # Overlap between data and reconstruction bins
+    overlap = np.maximum(np.minimum(e_star[1:, None], e_s[None, 1:]) -
+                         np.maximum(e_star[:-1, None], e_s[None, :-1]), 0)
 
-    nodes_x = np.concatenate([s[:,0] - dx[:,0] / 2,
-                              np.squeeze(s[:,1:] + s[:,:-1]) / 2,
-                              s[:,-1] + dx[:,-1] / 2])[np.newaxis].T
-
-    # Initialize sparse kernel matrix
-    K = np.zeros((N_x, N_b))
-
-    # Fill the kernel matrix
-    for ii in range(np.size(s_star,0)):
-        K[:, ii] = np.squeeze(np.maximum(
-            np.minimum(nodes_x[1:,:], nodes_b[:,ii + 1]) -
-            np.maximum(nodes_x[:-1,:], nodes_b[:,ii]), 0
-        ) / (nodes_b[:,ii + 1] - nodes_b[:,ii]))
-
-    # Multiply kernel by element area (~ integration)
-    A = K * (nodes_x[1:,:] - nodes_x[:-1,:])
-
-    return A
+    # Fraction of each reconstruction bin in each data bin, multiplied by data bin width (~ integration)
+    return overlap / np.diff(e_s)[None, :] * np.diff(e_star)[:, None]
 
 
 def elpi(da, prop=None):
     """
     Compute kernel/transfer function for ELPI+ based on Järvinen et al. (2014).
 
-    Parameters:
+    Parameters
     ----------
     da : array-like
-        Aerodynamic diameters in nanometers.
+        Aerodynamic diameters [nm].
     prop : dict, optional
-        ELPI+ properties. If not provided, defaults are used from `prop_elpi()`.
+        ELPI+ properties (d50 and s50). Defaults to props.elpi().
+        Cutoff diameters are given by prop['d50'].
 
-    Returns:
+    Returns
     -------
-    K : numpy.ndarray
-        Kernel/transfer function for each aerodynamic diameter.
-    d50 : numpy.ndarray
-        Cutoff diameters.
+    K : np.ndarray
+        Kernel, shape (n_stages, n).
     """
-
-    # If prop is not provided, use default properties from prop_elpi function
     if prop is None:
-        prop = props.elpi()  # Assuming prop_elpi() is a function that returns default properties
-    
-    d50 = prop['d50']
+        prop = props.elpi()
 
-    da, _, _ = shape_inputs(da)
-    da = da.T
+    d50 = np.asarray(prop['d50'], dtype=float)
+    s50 = np.asarray(prop['s50'], dtype=float)
+    da = np.ravel(da).astype(float)
 
-    # Define the function En
-    def En(da, d50, s50):
-        return 1 / (1 + (d50 / da) ** (2 * s50))
-
-    # Initialize kernel and intermediate variable B
-    K = np.zeros((len(d50), np.size(da)))
+    K = np.zeros((len(d50), len(da)))
     B = np.zeros(len(da))
 
-    # Loop through d50 values in reverse to compute the kernel K
+    # Loop through stages in reverse to compute the kernel
     for ii in range(len(d50) - 1, -1, -1):
-        t0 = En(da, d50[ii], prop['s50'][ii])[:,0]
-        K[ii, :] = t0 - B
-        B = 1 - (1 - B) * (1 - t0)
+        En = 1 / (1 + (d50[ii] / da) ** (2 * s50[ii]))  # stage collection efficiency
+        K[ii, :] = En - B
+        B = 1 - (1 - B) * (1 - En)
 
     K[K < 0] = 0  # ensure non-negativity of kernel
 
-    return K, d50
+    return K
 
 
-def tri(s_star0, s, R0, z=None):
+def tri(s_star, s, R, z=None):
     """
-    Evaluates a triangular transfer function from a setpoint and resolution.
-    
-    Parameters:
-    s_star0 (array-like): Setpoints.
-    s (array-like): Array of sizes.
-    R0 (array-like or float): Resolutions or a scalar resolution.
-    z (array-like or None): Charge states. If None, defaults to a single charge state.
-    
-    Returns:
-    Lambda (ndarray): Transfer function values.
+    Evaluate a triangular transfer function from a setpoint and resolution.
+
+    Parameters
+    ----------
+    s_star : array-like or Setpoint
+        Setpoints. If a PMA Setpoint, s_star = m_star [kg] and the
+        resolution is taken from the setpoint.
+    s : array-like
+        Evaluation points (same units as s_star).
+    R : array-like or float
+        Resolution(s). For a Setpoint input, R is instead the mass-mobility
+        exponent, used to scale the resolution with charge state.
+    z : array-like, optional
+        Charge states (Setpoint input only). Defaults to [1].
+
+    Returns
+    -------
+    Lambda : np.ndarray
+        Shape (n_star, n) for array inputs, or (n_star, n, n_z) for Setpoint inputs.
     """
+    s = _row(s)
 
-    if isinstance(s_star0[0], dict):
-        s, _, _ = shape_inputs(s)
+    if isinstance(s_star, Setpoint):  # PMA setpoint case
+        zet = R
+        R0 = s_star['Rm']
+        m_star = s_star['m_star']
+        z = [1] if z is None else np.atleast_1d(z).ravel()
 
-        # Handle PMA setpoint case
-        s_star0 = unpack(s_star0)
-
-        zet = R0
-        R0 = np.array(s_star0['Rm'])
-        s_star0 = np.array(s_star0['m_star'])
-        
-        if z is None:
-            z = [1]
-        else:
-            z = np.asarray(z)
-        
-        Lambda = np.zeros((np.size(s_star0), np.size(s), len(z)))
+        Lambda = np.zeros((s_star.n, s.size, len(z)))
         for ii, zi in enumerate(z):
-            s_star = s_star0 * zi
-            R = R0 * zi ** (1 / zet)
-            Lambda[:, :, ii] = tfer_tri0(s_star, s, R)
-    else:
-        s, s_star0, _ = shape_inputs(s, s_star0)
+            with np.errstate(divide='ignore', invalid='ignore'):  # e.g., for z = 0
+                Lambda[:, :, ii] = _tri0(m_star * zi, s, R0 * zi ** (1 / zet))
+        return Lambda
 
-        # Simple evaluation at a single charge state
-        if np.isscalar(R0):
-            R0 = R0 * np.ones_like(s_star0)
-        
-        Lambda = tfer_tri0(s_star0, s, R0)
-    
-    return Lambda
+    s_star = _col(s_star)
+    R = np.broadcast_to(_col(R), s_star.shape) if np.size(R) > 1 else R * np.ones_like(s_star)
+    return _tri0(s_star, s, R)
 
-def tfer_tri0(s_star, s, R):
+
+def _tri0(s_star, s, R):
     """
-    Simple transfer function evaluation.
-    
-    Parameters:
-    s_star (array-like): Setpoints.
-    s (array-like): Array of sizes.
-    R (array-like): Resolutions.
-    
-    Returns:
-    Lambda (ndarray): Transfer function values.
+    Triangular transfer function for setpoints s_star (column), points s (row), and resolution R.
     """
-    s_star = np.asarray(s_star)
-    s = np.asarray(s)
-    R = np.asarray(R)
-    
     s_max = s_star * (1 / R + 1)
     s_del = s_max - s_star
     s_min = 2 * s_star - s_max
-    
-    Lambda = np.where(
+
+    return np.where(
         s <= s_star,
         np.where(s > s_min, (s - s_min) / s_del, 0),
         np.where(s < s_max, (s_star - s) / s_del + 1, 0)
     )
-    
-    return Lambda

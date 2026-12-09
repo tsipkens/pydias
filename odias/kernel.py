@@ -1,8 +1,38 @@
 
 import numpy as np
 
-from autils import props
 from tfer import tfer
+
+
+def apply_charging(Lambda_z, d, z, *args, **kwargs):
+    """
+    Weight a charge-resolved transfer function by charge fractions and sum over charge states.
+
+    Parameters
+    ----------
+    Lambda_z : np.ndarray
+        Transfer function, shape (n_star, n, n_z).
+    d : np.ndarray
+        Particle mobility diameters [nm], used for charging.
+    z : np.ndarray
+        Integer charge states.
+    *args, **kwargs :
+        Additional arguments passed to tfer.charger (e.g., model).
+
+    Returns
+    -------
+    Lambda : np.ndarray
+        Transfer function summed over charge states, shape (n_star, n).
+    f_z : np.ndarray
+        Charge fractions, shape (n, n_z).
+    Lambda_z : np.ndarray
+        Charge-weighted transfer function, shape (n_star, n, n_z).
+    qbar : np.ndarray
+        Average charge on particles (not on transmitted particles).
+    """
+    f_z = tfer.charger(d, z, *args, **kwargs)
+    Lambda_z = Lambda_z * np.expand_dims(f_z, axis=0)
+    return np.sum(Lambda_z, axis=2), f_z, Lambda_z, tfer.mean_charge(f_z, z)
 
 
 def gen_pma(sp, m, d, z=None, prop=None, opt=None, **kwargs):
@@ -11,81 +41,62 @@ def gen_pma(sp, m, d, z=None, prop=None, opt=None, **kwargs):
 
     Parameters:
     ----------
-    sp : dict
-        Structure defining various setpoint parameters (e.g., m_star, V).
-        Use 'get_setpoint' method to generate this structure.
+    sp : Setpoint
+        PMA setpoints (see tfer.Setpoint or tfer.get_setpoint).
     m : float or np.ndarray
-        Particle mass.
+        Particle mass [fg].
     d : float or np.ndarray
-        Particle mobility diameter.
+        Particle mobility diameter [nm].
     z : np.ndarray, optional
         Integer charge state. If not provided, defaults to range(1, 5).
-    prop : dict, optional
-        Device properties (e.g., classifier length). Defaults to `prop_pma()`.
+    prop : PMAProp, optional
+        Device properties. Defaults to the properties stored in sp.
     opt : str, optional
         Alphanumeric code for transfer function evaluation method.
         If not provided, defaults to '1C'.
-    *args : Additional arguments passed to the `charger` function.
+    **kwargs : Additional arguments passed to the `charger` function.
 
     Returns:
     -------
     Lambda : np.ndarray
         Transfer function.
-    prop : dict
+    prop : PMAProp
         CPMA device settings.
     f_z : np.ndarray
         Charge fractions.
     Lambda_z : np.ndarray
-        Transfer function with individual charge contributions.
+        Transfer function with individual charge contributions, shape (n_star, n_z, n).
     qbar : np.ndarray
         Average charge on particles (not on transmitted particles).
     """
-
-    # Parse inputs
-    if opt is None:
-        opt = '1C'  # Default transfer function evaluation method
-
     if prop is None:
-        prop = props.pma()  # Use default PMA properties if not provided
+        prop = sp.prop
 
     if z is None:
         z = np.arange(1, 5)  # Default charge states [1, 2, 3, 4]
 
-    # Compute charge state
-    f_z, qbar, _ = tfer.charger(d, z, **kwargs)  # Get fraction charged for d
+    Lambda_z = tfer.pma(sp, m, d, z, prop, opt)
+    Lambda, f_z, Lambda_z, qbar = apply_charging(Lambda_z, d, z, **kwargs)
 
-    # PMA transfer function
-    Lambda_z, _ = tfer.pma(sp, m, d, z, prop, opt)
-
-    # Incorporate charge fraction
-    Lambda_z *= np.expand_dims(f_z, axis=0)
-
-    # Sum over multiple charge states
-    Lambda = np.sum(Lambda_z, axis=2)
-
-    # If nargout > 3 equivalent in Python (for additional outputs)
-    if Lambda_z.ndim == 3:
-        Lambda_z = np.transpose(Lambda_z, (0, 2, 1))
-
-    return Lambda, prop, f_z, Lambda_z, qbar
+    return Lambda, prop, f_z, np.transpose(Lambda_z, (0, 2, 1)), qbar
 
 
 def gen_smps(d_star, d, z=None, argin_dma=None, argin_z=None):
     """
-    Evaluates the transfer function of a differential mobility analyzer (DMA).
+    Evaluates the transfer function of a differential mobility analyzer (DMA), including charging.
 
     Parameters:
     ----------
     d_star : np.ndarray
-        Particle diameter, measurement set point for DMA [m].
+        Setpoint mobility diameter [nm].
     d : np.ndarray
-        Particle diameter, points in the integral, can be a vector [m].
+        Particle mobility diameter [nm].
     z : np.ndarray, optional
         Charge states, defaults to range(1, 5).
-    argin_dma : dict or list, optional
-        DMA properties, can be generated using prop_DMA function.
-    argin_z : dict or list, optional
-        Charging options for the `charger` function.
+    argin_dma : DMAProp or list, optional
+        Arguments for tfer.dma, after z (e.g., DMA properties).
+    argin_z : list, optional
+        Arguments for tfer.charger, after z (e.g., model).
 
     Returns:
     -------
@@ -94,39 +105,23 @@ def gen_smps(d_star, d, z=None, argin_dma=None, argin_z=None):
     f_z : np.ndarray
         Charging fractions.
     Omega_z : np.ndarray
-        Transfer function with individual charge contributions.
+        Transfer function with individual charge contributions, shape (n_star, n_z, n).
     qbar : np.ndarray
         Average charge on particles.
     """
-
-    # Parse inputs
     if z is None:
         z = np.arange(1, 5)  # Default charge states
 
-    if argin_dma is None:
-        argin_dma = []
-    elif not isinstance(argin_dma, list):
-        argin_dma = [argin_dma]
+    Omega_z = tfer.dma(d_star, d, z, *_as_list(argin_dma))
+    Omega, f_z, Omega_z, qbar = apply_charging(Omega_z, d, z, *_as_list(argin_z))
 
-    if argin_z is None:
-        argin_z = []
-    elif not isinstance(argin_z, list):
-        argin_z = [argin_z]
+    return Omega, f_z, np.transpose(Omega_z, (0, 2, 1)), qbar
 
-    # Evaluate particle charging fractions
-    f_z, qbar, _ = tfer.charger(d, z, *argin_z)  # Get fraction charged for d
 
-    # Evaluate DMA transfer function
-    Omega_z, _, _, _ = tfer.dma(d_star, d, z, *argin_dma)  # Call DMA transfer function
-
-    # Incorporate charge fraction
-    Omega_z *= np.expand_dims(f_z, axis=0)
-
-    # Sum over multiple charge states
-    Omega = np.sum(Omega_z, axis=2)
-
-    # If more outputs are needed
-    if Omega_z.ndim == 3:
-        Omega_z = np.transpose(Omega_z, (0, 2, 1))
-
-    return Omega, f_z, Omega_z, qbar
+def _as_list(x):
+    """
+    Wrap optional arguments in a list.
+    """
+    if x is None:
+        return []
+    return x if isinstance(x, list) else [x]

@@ -54,7 +54,7 @@ def read_cp2(fn1, fn2):
     sp = sp[0:-1]
 
     # Create grid corresponding to data.
-    grid_b = Grid.Grid(edges=[tfer.unpack(sp)['m_star'] * 1e18, mrbc_star])
+    grid_b = Grid.Grid(edges=[sp['m_star'] * 1e18, mrbc_star])
     grid_b.type = ['mp', 'mrbc']
 
     return b, grid_b, sp, prop_pma

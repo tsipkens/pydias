@@ -17,13 +17,12 @@ from scipy.sparse.csgraph import laplacian
 from scipy.ndimage import gaussian_filter
 from sklearn.neighbors import NearestNeighbors
 
-import numpy as np
 
 from autils.tools import tqdm2 as tqdm
 
 import time
 
-from cmap import textdone
+from autils.autils import textdone
 
 from bidias.Grid import PartialGrid
 
@@ -318,7 +317,7 @@ def tikhonov(A, b, lam, order=None, nx=None, bc=None, xi=None, grid=None, Lpr0=N
     x = odias_invert.regularization_engine(A, b, lam, Lpr0, **kwargs)
 
     end_time = time.time()
-    textdone(f' ({end_time - start_time:.2f} s)')
+    textdone(f' ({end_time - start_time:.2f} s)', inline=True)
     #-------------------------------------------------------------#
 
     # Uncertainty quantification
@@ -505,7 +504,7 @@ def exp_dist(A, b, lam, Gd=np.eye(2), vec2=None, vec1=None, grid=None, Lpr0=None
         start_time = time.time()  # time the contribution
         Lpr0, _, _ = exp_dist_lpr(Gd, vec2, vec1, grid, fast=fast)
         end_time = time.time()
-        textdone(f' ({end_time - start_time:.2f} s)')
+        textdone(f' ({end_time - start_time:.2f} s)', inline=True)
 
     #-- Choose and execute solver --------------------------------#
     print('Inverting system ...', end="", flush=True)
@@ -514,7 +513,7 @@ def exp_dist(A, b, lam, Gd=np.eye(2), vec2=None, vec1=None, grid=None, Lpr0=None
     x = odias_invert.regularization_engine(A, b, lam, Lpr0, **kwargs)
 
     end_time = time.time()
-    textdone(f' ({end_time - start_time:.2f} s)')
+    textdone(f' ({end_time - start_time:.2f} s)', inline=True)
     #-------------------------------------------------------------#
 
     #-- Uncertainty quantification -------------------------------#
@@ -564,7 +563,7 @@ def total_variation(A, b, lam, nx=None, grid=None, max_iter=3, xi=None, delta=1e
         x = odias_invert.lsq(A_aug2, b_aug, **kwargs)
 
     end_time = time.time()
-    textdone(f' ({end_time - start_time:.2f} s)')
+    textdone(f' ({end_time - start_time:.2f} s)', inline=True)
 
     print('\r' + '\033[36m' + '[ INVERSION COMPLETE! ]' + '\033[0m' + '\n\n')
 

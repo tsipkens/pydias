@@ -19,10 +19,10 @@ prop = autils.massmob_add(prop, 'soot')
 
 # Calculate transfer function
 opts = {'model': 'lt'}
-# A, _, _ = tfer.aac(d_star, d, prop, opts)
+# A = tfer.aac(d_star, d, prop, opts)  # equivalent, using setpoint diameters directly
 
-spa = tfer.Setpoint(prop, type='aac', da_star=d_star, Qsh=prop['Qsh'])
-A, _, _ = tfer.aac(spa, d, prop, opts)
+spa = tfer.Setpoint(prop, type='aac', da_star=d_star * 1e-9)  # setpoints are in SI units
+A = tfer.aac(spa, d, prop, opts)
 
 # Generate distribution
 mu_d = 120
@@ -46,8 +46,8 @@ autils.textdone()
 
 # Twomey inversion
 print('Running Twomey ...')
-xi = invert.get_init(Lb * A, Lb * b, d, d_star)
-x_two = invert.twomey(Lb * A, Lb * b, xi, f_bar=True)
+xi = invert.get_init(Lb @ A, Lb @ b, d, d_star)
+x_two = invert.twomey(Lb @ A, Lb @ b, xi, show_progress=True)
 autils.textdone()
 
 # Twomey-Markowski inversion
