@@ -579,6 +579,249 @@ def total_variation(A, b, lam, nx=None, grid=None, max_iter=3, xi=None, delta=1e
     return x
 
 
+# =========== LEVEL SET REGULARIZATION =========== #
+def _grid_maps(grid, n):
+    """
+    Functions mapping between solution vectors and 2D arrays on the full grid
+    (shape [ne[1], ne[0]], as in Grid.reshape). Works for Grid and PartialGrid,
+    where missing elements of a PartialGrid are flagged as invalid.
+    """
+    ne = grid.ne
+    idx = np.asarray(getattr(grid, 'remaining', np.arange(np.prod(ne))))
+    if len(idx) != n:
+        raise ValueError(f'Grid has {len(idx)} elements, but A has {n} columns.')
+
+    valid = np.zeros(np.prod(ne), bool)
+    valid[idx] = True
+    valid = valid.reshape([ne[1], ne[0]])
+
+    def to2d(v, fill=0.):
+        out = np.full(np.prod(ne), fill, dtype=float)
+        out[idx] = v
+        return out.reshape([ne[1], ne[0]])
+
+    def to1d(M):
+        return M.ravel()[idx]
+
+    return to2d, to1d, valid
+
+
+def _signed_distance(mask):
+    """
+    Signed distance function (in grid cells) for a boolean mask, positive inside.
+    The zero level lies halfway between inside and outside cells.
+    """
+    from scipy.ndimage import distance_transform_edt
+    if mask.all():
+        return np.full(mask.shape, np.inf)
+    if not mask.any():
+        return np.full(mask.shape, -np.inf)
+    return np.where(mask, distance_transform_edt(mask) - 0.5,
+                    -(distance_transform_edt(~mask) - 0.5))
+
+
+def _curvature(phi):
+    """
+    Mean curvature, div(grad(phi) / |grad(phi)|), using central differences.
+    Negative on convex regions where phi > 0, so adding alpha * kappa shrinks them.
+    """
+    py, px = np.gradient(phi)
+    norm = np.sqrt(px ** 2 + py ** 2) + 1e-10
+    return np.gradient(px / norm, axis=1) + np.gradient(py / norm, axis=0)
+
+
+def _keep_largest(S, w, n):
+    """
+    Keep the n connected regions of mask S with the largest sum of weights w
+    (8-connectivity).
+    """
+    from scipy.ndimage import label
+    lbl, n_lbl = label(S, structure=np.ones((3, 3)))
+    if n_lbl <= n:
+        return S
+    mass = np.bincount(lbl.ravel(), weights=w.ravel(), minlength=n_lbl + 1)[1:]
+    keep = np.argsort(mass)[::-1][:n] + 1
+    return np.isin(lbl, keep)
+
+
+def level_set(A, b, lam, order=1, grid=None, alpha=0.5, beta=0., xi=None, thr=0.01,
+              max_iter=20, n_inner=5, n_regions=None, bc=None, Lpr0=None, **kwargs):
+    """
+    Level set regularization, which promotes solutions that are clustered in
+    a small number of compact regions of the 2D domain, suppressing spurious
+    islands away from the main grouping(s).
+
+    The solution is represented as x = H(phi) * u, where H is the Heaviside
+    function, phi is a level set function defined on the grid (the support
+    of x is the region phi > 0), and u >= 0 is smooth inside the support.
+    The method approximately minimizes
+
+        ||A x - b||^2 + lam^2 ||L u||^2 + alpha * Perimeter(phi > 0) + beta * Area(phi > 0)
+
+    by alternating between:
+      1. u-step: Tikhonov solve restricted to the support (x = 0 outside),
+         solved with odias.invert.lsq (non-negative).
+      2. phi-step: evolving the boundary of the support with velocity
+         F + alpha * kappa, where F = -u * A'(A x - b) is the (normalized) shape
+         gradient of the data misfit (positive where adding cells reduces the
+         misfit) and kappa is the curvature of the boundary. The curvature term
+         smooths the boundary and removes small, isolated regions. phi is
+         re-initialized to a signed distance function after each phi-step.
+    Iterations stop when the support no longer changes.
+
+    Parameters:
+    -----------
+    A : np.ndarray or scipy.sparse matrix
+        Model matrix or kernel.
+    b : np.ndarray
+        Data vector.
+    lam : float
+        Tikhonov regularization parameter for smoothing inside the support.
+    order : int, optional
+        Order of Tikhonov smoothing inside the support (default 1).
+    grid : Grid or PartialGrid
+        Grid on which x is defined (required, to define the 2D geometry).
+    alpha : float, optional
+        Weight of the curvature (perimeter) term, in grid-cell units relative
+        to the data velocity, which is normalized to |F| <= 1 near the boundary.
+        Larger values give smoother, more compact supports and remove larger
+        islands; regions with radius below about alpha / |F| cells shrink and
+        vanish. Too small (e.g., 0.25) lets small islands survive; too large
+        trims the tails of the distribution. Default 0.5.
+    beta : float, optional
+        Area penalty (shrinks the support where the data are indifferent).
+        Sensitive: values above ~0.1 can collapse the support and remove
+        real parts of the distribution. Prefer n_regions. Default 0.
+    xi : np.ndarray, optional
+        Initial guess used to define the initial support. Defaults to the
+        Tikhonov solution with the same lam and order.
+    thr : float, optional
+        Initial support is xi > thr * max(xi). Default 0.01. The support
+        mostly shrinks from this initial guess (new regions are not created
+        far from the initial support), so keep this low enough to include the
+        tails of the distribution.
+    max_iter : int, optional
+        Maximum number of outer (u-step + phi-step) iterations. Default 20.
+    n_inner : int, optional
+        Number of level set time steps per phi-step. Default 5.
+    n_regions : int, optional
+        If given, only the n_regions largest connected regions of the support
+        (by mass) are kept after each phi-step. Use this to remove isolated
+        regions that the data weakly support (e.g., n_regions=1 for a
+        unimodal distribution). Default None (no limit).
+    bc : int, optional
+        Boundary condition for the Tikhonov operator (see tikhonov_lpr).
+    Lpr0 : sparse matrix, optional
+        Precomputed (unscaled) Tikhonov matrix.
+    **kwargs
+        Passed to odias.invert.lsq (e.g., method).
+
+    Returns:
+    --------
+    x : np.ndarray
+        Inverted solution.
+    phi : np.ndarray
+        Final level set function on the grid elements (support is phi > 0).
+    """
+    print('\r' + '\033[36m' + '[ LEVEL SET INVERSION ]' + '\033[0m')
+    if grid is None:
+        raise ValueError('level_set requires a Grid (or PartialGrid) to define the 2D domain.')
+
+    A, b, _ = reducer(A, b)
+    A = sp.csr_matrix(A)
+    b = np.asarray(b, dtype=float).ravel()
+    n = A.shape[1]
+    to2d, to1d, valid = _grid_maps(grid, n)
+
+    if Lpr0 is None:
+        Lpr0, _, _ = tikhonov_lpr(order, x_length=n, bc=bc, grid=grid)
+    L = sp.csc_matrix(lam * Lpr0)
+
+    start_time = time.time()
+
+    # Initial support, from the Tikhonov solution unless given.
+    if xi is None:
+        print('Initial Tikhonov solve ...', end="", flush=True)
+        xi = odias_invert.regularization_engine(A, b, lam, Lpr0, **kwargs)
+        textdone(inline=True)
+    xi = np.maximum(np.asarray(xi, dtype=float).ravel(), 0)
+
+    # For PartialGrid, missing elements copy the value at the nearest valid element,
+    # so that the edge of the partial domain does not act as a boundary of the support.
+    from scipy.ndimage import distance_transform_edt
+    if (~valid).any():
+        _, (vy, vx) = distance_transform_edt(~valid, return_indices=True)
+        extend = lambda M: M[vy, vx]
+    else:
+        extend = lambda M: M
+
+    S = (to2d(xi) > thr * xi.max()) & valid
+    phi = _signed_distance(extend(S))
+
+    def u_step(S):
+        """Tikhonov solve on the support, x = 0 elsewhere."""
+        cols = np.flatnonzero(to1d(S))
+        x = np.zeros(n)
+        if len(cols) == 0:
+            return x
+        Ls = L[:, cols]  # smoothing across the boundary pulls u smoothly to zero at the edge of the support
+        Ls = Ls[Ls.getnnz(axis=1) > 0]  # drop rows that only involve cells outside the support
+        A_aug = sp.vstack([A[:, cols], Ls])
+        b_aug = np.concatenate([b, np.zeros(Ls.shape[0])])
+        x[cols] = odias_invert.lsq(A_aug, b_aug, **kwargs)
+        return x
+
+    dt = 0.5 if alpha <= 0 else min(0.5, 0.2 / alpha)  # stable explicit time step
+
+    print('Evolving level set:')
+    converged = False
+    for it in tqdm(range(max_iter)):
+        # 1. u-step on the current support.
+        x = u_step(S)
+
+        # 2. phi-step: shape gradient of the misfit, extended off the support
+        #    using the value of u at the nearest support cell.
+        g = A.T @ (A @ x - b)
+        u2 = to2d(x)
+        _, (iy, ix) = distance_transform_edt(~S, return_indices=True)
+        u_ext = u2[iy, ix]
+        F = extend(-to2d(g) * u_ext)
+        band = valid & (np.abs(phi) <= 2)  # normalize on a narrow band around the boundary
+        F_max = np.max(np.abs(F[band])) if band.any() else 0.
+        if F_max > 0:
+            F = F / F_max
+        F = F - beta
+
+        for _ in range(n_inner):
+            phi = extend(phi + dt * (F + alpha * _curvature(phi)))
+
+        S_new = (phi > 0) & valid
+        if n_regions is not None:  # keep only the n_regions largest regions (by mass)
+            S_new = _keep_largest(S_new, u_ext, n_regions)
+        phi = _signed_distance(extend(S_new))
+
+        if not S_new.any():
+            raise RuntimeError('Level set support vanished. Try reducing alpha or beta.')
+
+        n_changed = np.sum(S_new != S)
+        S = S_new
+        if n_changed == 0:
+            converged = True
+            break
+
+    if not converged:  # final u-step for the final support
+        x = u_step(S)
+        print('\033[93m' + f'Level set reached max_iter = {max_iter} without the support converging.' + '\033[0m')
+    else:
+        print(f'Support converged after {it + 1} iteration(s).')
+
+    end_time = time.time()
+    textdone(f' ({end_time - start_time:.2f} s)')
+    print('\r' + '\033[36m' + '[ INVERSION COMPLETE! ]' + '\033[0m' + '\n\n')
+
+    return x, to1d(phi)
+
+
 def twomey(*args, **kwargs):
     """
     Twomey regularization, refers to odias method.
