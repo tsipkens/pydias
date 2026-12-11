@@ -549,9 +549,10 @@ def fit_sample(x, edges, gen_plot=False):
 
     if gen_plot:
         plt.figure(figsize=(10,10))
-        plt.pcolor(edges[0], edges[1], np.reshape(x, [len(edges[1]), len(edges[0])]), cmap='grey_r')
-        plt.scatter(10**(samples[:,0]), 
-                    10**(samples[:,1]), 1, c='r', alpha=0.08)
+        plt.pcolormesh(edges[0], edges[1], np.reshape(x, [len(edges[1]), len(edges[0])]), cmap='grey_r',
+                       rasterized=True)  # raster cells, keep axes vector when saving
+        plt.scatter(10**(samples[:,0]),
+                    10**(samples[:,1]), 1, c='r', alpha=0.08, rasterized=True)
         pha.overlay()
         plt.gca().set_box_aspect(1)
         plt.xscale('log')
@@ -628,9 +629,10 @@ def fit_gmm(x, edges, n=1, n_init=20, init_params='k-means++', rho=None, mu=None
     samples = samples * scaler.scale_ + scaler.mean_
     if gen_plot:
         plt.figure(figsize=(10,10))
-        plt.pcolor(edges[0], edges[1], np.reshape(x, [len(edges[1]), len(edges[0])]), cmap='grey_r')
-        plt.scatter(10**(samples[:,0]), 
-                    10**(samples[:,1]), 1, c='r', alpha=0.08)
+        plt.pcolormesh(edges[0], edges[1], np.reshape(x, [len(edges[1]), len(edges[0])]), cmap='grey_r',
+                       rasterized=True)  # raster cells, keep axes vector when saving
+        plt.scatter(10**(samples[:,0]),
+                    10**(samples[:,1]), 1, c='r', alpha=0.08, rasterized=True)
         pha.overlay()
         plt.gca().set_box_aspect(1)
         plt.xscale('log')

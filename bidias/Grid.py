@@ -365,7 +365,11 @@ class Grid:
 
         xp, yp = np.meshgrid(self.edges[0], self.edges[1])
         
-        mesh = plt.pcolor(xp, yp, self.reshape(x), cmap=cmap, **kwargs)
+        # Rasterize the mesh so saved vector figures (PDF/SVG/EPS) embed the cells
+        # as an image rather than thousands of individual squares. Axes, labels,
+        # and any lines added afterwards remain vector. Override with rasterized=False.
+        kwargs.setdefault('rasterized', True)
+        mesh = plt.pcolormesh(xp, yp, self.reshape(x), cmap=cmap, **kwargs)
 
         # This creates an empty version of the plot with axes for saving purposes.
 
