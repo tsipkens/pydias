@@ -1166,6 +1166,43 @@ def tri(s_star, s, R, z=None):
     return _tri0(s_star, s, R)
 
 
+def gauss(s_star, s, sig, mode='peak'):
+    """
+    Evaluate a Gaussian transfer function (no charging), e.g., for instruments
+    where the measured quantity is broadened by a normally-distributed error
+    (such as single-particle ICP-MS).
+
+    Parameters
+    ----------
+    s_star : array-like
+        Setpoints / centers of the Gaussian (e.g., measured mass).
+    s : array-like
+        Evaluation points, same units as s_star (e.g., particle mass).
+    sig : array-like or float
+        Standard deviation(s) of the Gaussian, same units as s. Either a scalar
+        or one value per setpoint.
+    mode : str, optional
+        'peak' (default) scales the function to a maximum of 1 (analogous to
+        tfer.tri), 'pdf' returns a normalized PDF in s_star (units of 1/[s]).
+
+    Returns
+    -------
+    Lambda : np.ndarray
+        Transfer function, shape (n_star, n).
+    """
+    s = _row(s)
+    s_star = _col(s_star)
+    sig = _col(sig) if np.size(sig) > 1 else float(sig)
+
+    Lambda = np.exp(-(s - s_star) ** 2 / (2 * sig ** 2))
+    if mode == 'pdf':
+        Lambda = Lambda / (np.sqrt(2 * np.pi) * sig)
+    elif mode != 'peak':
+        raise ValueError(f"Unknown mode: '{mode}'.")
+
+    return Lambda
+
+
 def _tri0(s_star, s, R):
     """
     Triangular transfer function for setpoints s_star (column), points s (row), and resolution R.
